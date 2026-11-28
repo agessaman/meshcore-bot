@@ -40,6 +40,8 @@ semantic versioning.
 
 ### Fixed
 
+- Weather lookups honor Canadian province abbreviations and country qualifiers. Queries such as `wx Victoria, BC` and `wx Victoria, CAN` search in Canada. If a qualified lookup fails, the bot reports that it could not find the location.
+
 - A `path` reply that needed two messages could go out as three. The path command split its reply to the channel byte budget but didn't count the `...` marker it appends to each split part, so a part that nearly filled the budget went over once the marker was added and the send layer split it again with its own `(1/2)`/`(2/2)` numbering. The split now leaves room for the marker.
 - Weather temperatures, wind speeds, gusts and visibility now round to the nearest whole number (halves away from zero) instead of being cut off. `gwx` and `wx` on Open-Meteo showed 36.9°F as 36°F and −0.9°C as 0°C, NOAA's dew point and visibility were cut off the same way, and the newer providers rounded halves to even, so 2.5°C showed as 36°F instead of 37°F.
 - Weather replies and the weather service are now fully translated in German, Spanish, French, Dutch, Polish and Portuguese (and, through them, Canadian French and Brazilian Portuguese). The weather descriptions, daily forecast and rain alert messages, unit lines, alert time formats and `wx` subcommand help fell back to English before; Polish also lacked the compass directions.
