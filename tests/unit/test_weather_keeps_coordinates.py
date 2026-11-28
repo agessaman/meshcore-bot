@@ -127,7 +127,7 @@ def test_city_geocoding_keeps_a_zero_latitude(query):
 
 
 @pytest.mark.parametrize(("query", "default_state", "found_by"), [
-    ("Equator Town, XQ", "", "Equator Town, XQ, ST"),
+    ("Equator Town, XQ", "", "Equator Town, XQ"),
     ("Equator Town", "Province", "Equator Town, Province, ST"),
 ])
 @pytest.mark.parametrize("cached", [False, True])
@@ -136,7 +136,9 @@ def test_state_lookups_keep_a_zero_latitude(query, default_state, found_by, cach
 
     bot = Mock()
     bot.db_manager.get_cached_geocoding = Mock(
-        side_effect=lambda q: (0.0, 6.73) if cached and q == found_by else (None, None)
+        side_effect=lambda q: (0.0, 6.73) if cached and q in {
+            found_by, f"qualified::{found_by.casefold()}"
+        } else (None, None)
     )
     bot.db_manager.get_cached_json = Mock(return_value={"city": "Equator Town"})
     bot.config = configparser.ConfigParser()

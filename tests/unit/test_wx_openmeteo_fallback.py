@@ -137,3 +137,52 @@ async def test_alerts_outside_coverage(fallback, expected):
     await wx._send_full_alert_list(Mock(), *TOKYO)
     wx.send_response.assert_awaited_once()
     assert wx.send_response.await_args.args[1] == expected
+
+
+@pytest.mark.parametrize(("query", "search", "status"), [
+    ("Victoria, bc", "Victoria, British Columbia, Canada", 404),
+    ("Victoria, can", "Victoria, Canada", 400),
+    ("Victoria, BC, Canada", "Victoria, British Columbia, Canada", 404),
+])
+def test_qualified_victoria_falls_back_at_the_canadian_coordinates(monkeypatch, query, search, status):
+    from modules import utils
+
+    wx = _wx()
+    nws = _nws(wx, status)
+    victoria = (48.4283, -123.3647)
+    address = {"city": "Victoria", "country_code": "ca", "ISO3166-2-lvl4": "CA-BC"}
+    result = Mock(latitude=victoria[0], longitude=victoria[1], raw={"address": address})
+    old_cache = {"Victoria, BC, US": (28.8, -97.0), "Victoria, Canada": (28.8, -97.0)}
+    wx.bot.db_manager.get_cached_geocoding.side_effect = lambda key: old_cache.get(key, (None, None))
+    wx.bot.db_manager.cache_geocoding.side_effect = lambda key, lat, lon: old_cache.update({key: (lat, lon)})
+    wx.bot.db_manager.get_cached_json.return_value = address
+    geocoder = Mock()
+    geocoder.geocode.return_value = result
+    monkeypatch.setattr(utils, "get_nominatim_geocoder", Mock(return_value=geocoder))
+    monkeypatch.setattr(utils, "PYCOUNTRY_AVAILABLE", False)
+
+    assert wx._get_weather_for_location_sync(query, "city") == "Victoria, CA: Clear 20°C"
+    geocoder.geocode.assert_called_once_with(
+        search, timeout=10, language="en", country_codes="ca", addressdetails=True
+    )
+    assert nws.call_args.args[0] == "https://api.weather.gov/points/48.4283,-123.3647"
+    assert wx.fallback_provider._get_open_meteo_weather_with_conditions.call_args.args[:2] == victoria
+
+
+@pytest.mark.asyncio
+async def test_missing_or_wrong_province_never_retries_with_the_default_region(monkeypatch):
+    from modules import utils
+
+    wx = _wx()
+    wx.bot.db_manager.get_cached_geocoding.return_value = (None, None)
+    wrong_province = Mock(latitude=45.0, longitude=-63.0, raw={
+        "address": {"city": "Victoria", "country_code": "ca", "ISO3166-2-lvl4": "CA-NS"},
+    })
+    geocode = AsyncMock(side_effect=[None, wrong_province])
+    monkeypatch.setattr(utils, "rate_limited_nominatim_geocode", geocode)
+
+    for _ in range(2):
+        assert await utils.geocode_city(wx.bot, "Victoria, BC") == (None, None, None)
+    assert geocode.await_count == 2
+    assert all(call.args[1] == "Victoria, British Columbia, Canada" for call in geocode.await_args_list)
+    wx.bot.db_manager.cache_geocoding.assert_not_called()

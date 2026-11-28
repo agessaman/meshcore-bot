@@ -581,13 +581,14 @@ def normalize_country_name(country_input: str) -> tuple[Optional[str], Optional[
         tuple: (iso_code, standard_name) or (None, None) if not found
         Example: ("SE", "Sweden") or ("US", "United States")
     """
-    if not PYCOUNTRY_AVAILABLE:
-        return None, None
-
     if not country_input:
         return None, None
 
     country_input = country_input.strip()
+    if country_input.casefold() in {"ca", "can", "canada"}:
+        return "CA", "Canada"
+    if not PYCOUNTRY_AVAILABLE:
+        return None, None
 
     # Try to find by alpha_2 code (e.g., "US", "SE")
     if len(country_input) == 2:
@@ -688,10 +689,9 @@ def is_country_name(text: str) -> bool:
     if not text:
         return False
 
-    if PYCOUNTRY_AVAILABLE:
-        iso_code, _ = normalize_country_name(text)
-        if iso_code is not None:
-            return True
+    iso_code, _ = normalize_country_name(text)
+    if iso_code is not None:
+        return True
 
     if US_AVAILABLE:
         state_abbr, _ = normalize_us_state(text)
@@ -723,15 +723,41 @@ def is_us_state(text: str) -> bool:
     return False
 
 
-def parse_location_string(location: str) -> tuple[str, Optional[str], Optional[str]]:
+_CANADIAN_PROVINCES = {
+    "AB": "Alberta",
+    "BC": "British Columbia",
+    "MB": "Manitoba",
+    "NB": "New Brunswick",
+    "NL": "Newfoundland and Labrador",
+    "NS": "Nova Scotia",
+    "NT": "Northwest Territories",
+    "NU": "Nunavut",
+    "ON": "Ontario",
+    "PE": "Prince Edward Island",
+    "QC": "Quebec",
+    "SK": "Saskatchewan",
+    "YT": "Yukon",
+}
+# These standalone province abbreviations also name countries in ISO 3166-1.
+_AMBIGUOUS_PROVINCE_CODES = {"NL", "NU", "PE", "SK", "YT"}
+
+
+def _canadian_province_code(value: str) -> Optional[str]:
+    code = value.upper().removeprefix("CA-")
+    if code in _CANADIAN_PROVINCES:
+        return code
+    name = value.casefold().replace("é", "e")
+    return next((code for code, province in _CANADIAN_PROVINCES.items() if name == province.casefold()), None)
+
+
+def parse_location_string(location: str, default_country: str = "") -> tuple[str, Optional[str], Optional[str]]:
     """Parse a location string into city, state/country parts.
 
     Args:
         location: Location string (e.g., "Stockholm, Sweden" or "Seattle, WA")
 
     Returns:
-        tuple: (city, state_or_country, type) where type is "state", "country", or None
-        Example: ("Stockholm", "Sweden", "country") or ("Seattle", "WA", "state")
+        tuple: (city, region, type) where type is "state", "province", "country", or None.
     """
     if ',' not in location:
         return location.strip(), None, None
@@ -741,6 +767,13 @@ def parse_location_string(location: str) -> tuple[str, Optional[str], Optional[s
         return location.strip(), None, None
 
     city, second_part = parts
+
+    province = _canadian_province_code(second_part)
+    if province and (
+        second_part.upper() not in _AMBIGUOUS_PROVINCE_CODES
+        or normalize_country_name(default_country)[0] == "CA"
+    ):
+        return city, province, "province"
 
     # Check if it's a US state
     if is_us_state(second_part):
@@ -823,7 +856,8 @@ def _reverse_cache_key(bot: Any, lat: Any, lon: Any) -> str:
 
 
 async def rate_limited_nominatim_geocode(
-    bot: Any, query: Union[str, Mapping[str, str]], timeout: int = 10
+    bot: Any, query: Union[str, Mapping[str, str]], timeout: int = 10,
+    *, country_code: Optional[str] = None,
 ) -> Optional[Any]:
     """Perform rate-limited Nominatim geocoding (forward geocoding).
 
@@ -831,20 +865,20 @@ async def rate_limited_nominatim_geocode(
         bot: Bot instance (must have nominatim_rate_limiter attribute).
         query: Location query string or structured Nominatim dict (e.g. postalcode).
         timeout: Request timeout in seconds.
+        country_code: ISO alpha-2 restriction for an explicitly qualified place.
 
     Returns:
         Optional[Any]: Geocoding result or None if failed/timed out.
     """
-    if not hasattr(bot, 'nominatim_rate_limiter'):
-        # Fallback if rate limiter not initialized
-        geolocator = get_nominatim_geocoder(timeout=timeout)
-        return await asyncio.to_thread(geolocator.geocode, query, timeout=timeout, language=_nominatim_language(bot))
-
-    # Atomically reserve a slot shared with synchronous worker-thread callers.
-    await bot.nominatim_rate_limiter.wait_and_request()
+    if hasattr(bot, 'nominatim_rate_limiter'):
+        # Atomically reserve a slot shared with synchronous worker-thread callers.
+        await bot.nominatim_rate_limiter.wait_and_request()
 
     geolocator = get_nominatim_geocoder(timeout=timeout)
-    return await asyncio.to_thread(geolocator.geocode, query, timeout=timeout, language=_nominatim_language(bot))
+    options = {"country_codes": country_code.lower(), "addressdetails": True} if country_code else {}
+    return await asyncio.to_thread(
+        geolocator.geocode, query, timeout=timeout, language=_nominatim_language(bot), **options
+    )
 
 
 async def rate_limited_nominatim_reverse(bot: Any, coordinates: str, timeout: int = 10) -> Optional[Any]:
@@ -871,7 +905,8 @@ async def rate_limited_nominatim_reverse(bot: Any, coordinates: str, timeout: in
 
 
 def rate_limited_nominatim_geocode_sync(
-    bot: Any, query: Union[str, Mapping[str, str]], timeout: int = 10
+    bot: Any, query: Union[str, Mapping[str, str]], timeout: int = 10,
+    *, country_code: Optional[str] = None,
 ) -> Optional[Any]:
     """Perform rate-limited Nominatim geocoding (synchronous version).
 
@@ -879,20 +914,18 @@ def rate_limited_nominatim_geocode_sync(
         bot: Bot instance (must have nominatim_rate_limiter attribute).
         query: Location query string or structured Nominatim dict (e.g. postalcode).
         timeout: Request timeout in seconds.
+        country_code: ISO alpha-2 restriction for an explicitly qualified place.
 
     Returns:
         Optional[Any]: Geocoding result or None if failed/timed out.
     """
-    if not hasattr(bot, 'nominatim_rate_limiter'):
-        # Fallback if rate limiter not initialized
-        geolocator = get_nominatim_geocoder(timeout=timeout)
-        return geolocator.geocode(query, timeout=timeout, language=_nominatim_language(bot))
-
-    # Reserve the slot before the request, not after: this runs on worker threads.
-    bot.nominatim_rate_limiter.wait_and_request_sync()
+    if hasattr(bot, 'nominatim_rate_limiter'):
+        # Reserve the slot before issuing the request on the worker thread.
+        bot.nominatim_rate_limiter.wait_and_request_sync()
 
     geolocator = get_nominatim_geocoder(timeout=timeout)
-    return geolocator.geocode(query, timeout=timeout, language=_nominatim_language(bot))
+    options = {"country_codes": country_code.lower(), "addressdetails": True} if country_code else {}
+    return geolocator.geocode(query, timeout=timeout, language=_nominatim_language(bot), **options)
 
 
 def rate_limited_nominatim_reverse_sync(bot: Any, coordinates: str, timeout: int = 10) -> Optional[Any]:
@@ -939,7 +972,11 @@ def _run_geocode_steps_sync(bot: Any, steps: _GeocodeSteps, timeout: int) -> Any
         fetch = rate_limited_nominatim_geocode_sync if kind == "geocode" else rate_limited_nominatim_reverse_sync
         result, error = None, None
         try:
-            result = fetch(bot, arg, timeout=timeout)
+            if kind == "qualified_geocode":
+                query, country_code = arg
+                result = rate_limited_nominatim_geocode_sync(bot, query, timeout=timeout, country_code=country_code)
+            else:
+                result = fetch(bot, arg, timeout=timeout)
         except BaseException as e:
             error = e
 
@@ -957,7 +994,11 @@ async def _run_geocode_steps_async(bot: Any, steps: _GeocodeSteps, timeout: int)
         fetch = rate_limited_nominatim_geocode if kind == "geocode" else rate_limited_nominatim_reverse
         result, error = None, None
         try:
-            result = await fetch(bot, arg, timeout=timeout)
+            if kind == "qualified_geocode":
+                query, country_code = arg
+                result = await rate_limited_nominatim_geocode(bot, query, timeout=timeout, country_code=country_code)
+            else:
+                result = await fetch(bot, arg, timeout=timeout)
         except BaseException as e:
             error = e
 
@@ -1020,6 +1061,72 @@ def geocode_zipcode_sync(bot: Any, zipcode: str, default_country: Optional[str] 
     return _run_geocode_steps_sync(bot, _geocode_zipcode_steps(bot, zipcode, default_country), timeout)
 
 
+def _geocode_qualified_city_steps(
+    bot: Any, location: str, default_country: str, include_address_info: bool
+) -> _GeocodeSteps:
+    """Resolve a qualified name within the requested region, using a separate cache key."""
+    city, region, region_type = parse_location_string(location, default_country)
+    if not city or not region:
+        return None, None, None
+
+    province_code = region if region_type == "province" else None
+    country_code, country_name = normalize_country_name(region) if region_type == "country" else (None, None)
+    state_code, state_name = normalize_us_state(region) if region_type == "state" else (None, None)
+
+    if country_code == "CA" and "," in city:
+        place, province = (part.strip() for part in city.rsplit(",", 1))
+        province_code = _canadian_province_code(province)
+        if province_code:
+            city = place
+
+    if province_code:
+        country_code = "CA"
+        query = f"{city}, {_CANADIAN_PROVINCES[province_code]}, Canada"
+    elif state_code:
+        if state_code in {"AS", "GU", "MP", "PR", "VI", "UM", "FM", "MH", "PW"}:
+            country_code = state_code
+            query = f"{city}, {state_name}"
+        else:
+            country_code = "US"
+            query = f"{city}, {state_name}, United States"
+    else:
+        query = f"{city}, {country_name or region}"
+
+    # Older free-form/default lookups may have cached a same-named place elsewhere.
+    cache_key = f"qualified:{country_code or ''}:{query.casefold()}"
+    db = bot.db_manager
+    lat, lon = db.get_cached_geocoding(cache_key)
+    address_info = None
+    if lat is None or lon is None:
+        request = ("qualified_geocode", (query, country_code)) if country_code else ("geocode", query)
+        result = yield request
+        if not result:
+            return None, None, None
+        address_info = result.raw.get("address") or {}
+        if province_code:
+            actual_province = address_info.get("ISO3166-2-lvl4") or address_info.get("state") or ""
+            if _canadian_province_code(actual_province) != province_code:
+                return None, None, None
+        lat, lon = result.latitude, result.longitude
+        db.cache_geocoding(cache_key, lat, lon)
+
+    if not include_address_info:
+        return lat, lon, None
+
+    if not address_info:
+        reverse_key = _reverse_cache_key(bot, lat, lon)
+        address_info = db.get_cached_json(reverse_key, "geolocation")
+        if not address_info:
+            try:
+                result = yield ("reverse", f"{lat}, {lon}")
+                if result:
+                    address_info = result.raw.get("address") or {}
+                    db.cache_json(reverse_key, address_info, "geolocation", cache_hours=720)
+            except Exception:
+                address_info = None
+    return lat, lon, address_info
+
+
 def _geocode_city_steps(bot: Any, city: str, default_state: Optional[str],
                         default_country: Optional[str], include_address_info: bool,
                         *, async_rules: bool) -> _GeocodeSteps:
@@ -1040,49 +1147,14 @@ def _geocode_city_steps(bot: Any, city: str, default_state: Optional[str],
             default_country = bot.config.get('Weather', 'default_country', fallback='US')
 
         city_clean = city.strip()
-        state_abbr = None
-        country_name = None
-
-        # Parse city, state/country format if present
-        if ',' in city_clean:
-            parts = [p.strip() for p in city_clean.rsplit(',', 1)]
-            if len(parts) == 2:
-                city_clean = parts[0]
-                second_part = parts[1]
-
-                # Use geocoding helpers to determine if it's a state or country
-                try:
-
-                    _, parsed_part, part_type = parse_location_string(f"{city_clean}, {second_part}")
-
-                    if part_type == "state":
-                        state_abbr, _ = normalize_us_state(second_part)
-                        if not state_abbr:
-                            state_abbr = second_part.upper() if len(second_part) <= 2 else None
-                    elif part_type == "country":
-                        iso_code, country_name = normalize_country_name(second_part)
-                        if iso_code:
-                            # Use the normalized country name for better geocoding
-                            country_name = country_name
-                        else:
-                            country_name = second_part
-                    else:
-                        # Fallback to original logic
-                        if len(second_part) <= 2:
-                            state_abbr = second_part.upper()
-                        else:
-                            country_name = second_part
-                except ImportError:
-                    # Fallback if helpers not available
-                    if len(second_part) <= 2:
-                        state_abbr = second_part.upper()
-                    else:
-                        country_name = second_part
+        if "," in city_clean:
+            return (yield from _geocode_qualified_city_steps(
+                bot, city_clean, default_country, include_address_info
+            ))
 
         # Handle major cities with multiple locations (prioritize major cities).
-        # Skip when user specified a country (e.g. "Paris, FR") so we honor their choice.
-        major_city_queries = get_major_city_queries(city_clean, state_abbr)
-        if major_city_queries and not country_name:
+        major_city_queries = get_major_city_queries(city_clean)
+        if major_city_queries:
             # Try major city options first
             for major_city_query in major_city_queries:
                 cached_lat, cached_lon = bot.db_manager.get_cached_geocoding(major_city_query)
@@ -1116,149 +1188,80 @@ def _geocode_city_steps(bot: Any, city: str, default_state: Optional[str],
 
                 return lat, lon, address_info
 
-        # If country name was parsed (not a state abbreviation), try geocoding with country first
-        if country_name:
-            # Try with country name directly (e.g., "Stockholm, Sweden")
-            country_query = f"{city_clean}, {country_name}"
-            cached_lat, cached_lon = bot.db_manager.get_cached_geocoding(country_query)
-            if cached_lat is not None and cached_lon is not None:
-                lat, lon = cached_lat, cached_lon
-            else:
-                location = (yield ("geocode", country_query))
-                if location:
-                    bot.db_manager.cache_geocoding(country_query, location.latitude, location.longitude)
-                    lat, lon = location.latitude, location.longitude
-                else:
-                    lat, lon = None, None
+        # Try the unqualified name first so prominent world cities resolve naturally.
+        location = (yield ("geocode", city_clean))
+        if location:
+            # Check if result is in default country and is a small/obscure location
+            # If so, we'll try with default country/state as fallback
+            result_in_default_country = False
+            is_obscure_location = False
 
-            if lat is not None and lon is not None:
-                address_info = None
-                if include_address_info:
-                    # Check cache for reverse geocoding result
-                    reverse_cache_key = _reverse_cache_key(bot, lat, lon)
-                    cached_address = bot.db_manager.get_cached_json(reverse_cache_key, "geolocation")
-                    if cached_address:
-                        address_info = cached_address
-                    else:
-                        try:
-                            reverse_location = (yield ("reverse", f"{lat}, {lon}"))
-                            if reverse_location:
-                                address_info = reverse_location.raw.get('address', {})
-                                # Cache the reverse geocoding result
-                                bot.db_manager.cache_json(reverse_cache_key, address_info, "geolocation", cache_hours=720)
-                        except:
-                            address_info = {}
-                return lat, lon, address_info
+            # The async variant always checks the result; the sync one only
+            # when address info was requested.
+            if async_rules or include_address_info:
+                try:
+                    reverse_location = (yield ("reverse", f"{location.latitude}, {location.longitude}"))
+                    if reverse_location:
+                        address = reverse_location.raw.get('address', {})
+                        result_country = address.get('country', '').upper()
+                        result_country_code = address.get('country_code', '').upper()
 
-        # If state abbreviation was parsed, use it
-        if state_abbr:
-            state_query = f"{city_clean}, {state_abbr}, {default_country}"
-            cached_lat, cached_lon = bot.db_manager.get_cached_geocoding(state_query)
-            if cached_lat is not None and cached_lon is not None:
-                lat, lon = cached_lat, cached_lon
-            else:
-                location = (yield ("geocode", state_query))
-                if location:
-                    bot.db_manager.cache_geocoding(state_query, location.latitude, location.longitude)
-                    lat, lon = location.latitude, location.longitude
-                else:
-                    lat, lon = None, None
+                        # Check if result is in default country
+                        default_country_upper = default_country.upper()
+                        if (result_country == default_country_upper or
+                            result_country_code == default_country_upper or
+                            'United States' in result_country and default_country_upper == 'US'):
+                            result_in_default_country = True
 
-            if lat is not None and lon is not None:
-                address_info = None
-                if include_address_info:
-                    # Check cache for reverse geocoding result
-                    reverse_cache_key = _reverse_cache_key(bot, lat, lon)
-                    cached_address = bot.db_manager.get_cached_json(reverse_cache_key, "geolocation")
-                    if cached_address:
-                        address_info = cached_address
-                    else:
-                        try:
-                            reverse_location = (yield ("reverse", f"{lat}, {lon}"))
-                            if reverse_location:
-                                address_info = reverse_location.raw.get('address', {})
-                                # Cache the reverse geocoding result
-                                bot.db_manager.cache_json(reverse_cache_key, address_info, "geolocation", cache_hours=720)
-                        except:
-                            address_info = {}
-                return lat, lon, address_info
-
-        # If no country/state specified, try city name alone first (finds most prominent international city)
-        # This handles cases like "Tokyo" -> Tokyo, Japan (not Tokyo, WA)
-        if not state_abbr and not country_name:
-            location = (yield ("geocode", city_clean))
-            if location:
-                # Check if result is in default country and is a small/obscure location
-                # If so, we'll try with default country/state as fallback
-                result_in_default_country = False
-                is_obscure_location = False
-
-                # The async variant always checks the result; the sync one only
-                # when address info was requested.
-                if async_rules or include_address_info:
-                    try:
-                        reverse_location = (yield ("reverse", f"{location.latitude}, {location.longitude}"))
-                        if reverse_location:
-                            address = reverse_location.raw.get('address', {})
-                            result_country = address.get('country', '').upper()
-                            result_country_code = address.get('country_code', '').upper()
-
-                            # Check if result is in default country
-                            default_country_upper = default_country.upper()
-                            if (result_country == default_country_upper or
-                                result_country_code == default_country_upper or
-                                'United States' in result_country and default_country_upper == 'US'):
-                                result_in_default_country = True
-
-                                # Check if it's an obscure location (county, township, small town)
-                                place_type = address.get('type', '').lower()
-                                if async_rules:
-                                    place_name = (address.get('city') or
-                                                address.get('town') or
-                                                address.get('village') or
-                                                address.get('municipality') or
-                                                address.get('county', '')).lower()
-                                    # Obscure if it's a county, township, or if neither name contains the other
-                                    name_mismatch = bool(place_name and city_clean.lower() not in place_name
-                                                         and place_name not in city_clean.lower())
-                                else:
-                                    place_name = address.get('city') or address.get('town') or address.get('village') or ''
-                                    # Obscure if it's a county, township, or if city name doesn't match
-                                    name_mismatch = city_clean.lower() not in place_name.lower()
-                                if ('county' in place_type or
-                                    'township' in place_type or
-                                    name_mismatch):
-                                    is_obscure_location = True
-                    except:
-                        pass
-
-                # If result is in default country and is obscure, skip it and try with default country/state
-                if result_in_default_country and is_obscure_location:
-                    # Fall through to try with default country/state
+                            # Check if it's an obscure location (county, township, small town)
+                            place_type = address.get('type', '').lower()
+                            if async_rules:
+                                place_name = (address.get('city') or
+                                            address.get('town') or
+                                            address.get('village') or
+                                            address.get('municipality') or
+                                            address.get('county', '')).lower()
+                                # Obscure if it's a county, township, or if neither name contains the other
+                                name_mismatch = bool(place_name and city_clean.lower() not in place_name
+                                                     and place_name not in city_clean.lower())
+                            else:
+                                place_name = address.get('city') or address.get('town') or address.get('village') or ''
+                                # Obscure if it's a county, township, or if city name doesn't match
+                                name_mismatch = city_clean.lower() not in place_name.lower()
+                            if ('county' in place_type or
+                                'township' in place_type or
+                                name_mismatch):
+                                is_obscure_location = True
+                except:
                     pass
-                else:
-                    # Use the international result (either not in default country, or is a proper city match)
-                    bot.db_manager.cache_geocoding(city_clean, location.latitude, location.longitude)
-                    lat, lon = location.latitude, location.longitude
 
-                    address_info = None
-                    if include_address_info:
-                        # Check cache for reverse geocoding result
-                        reverse_cache_key = _reverse_cache_key(bot, lat, lon)
-                        cached_address = bot.db_manager.get_cached_json(reverse_cache_key, "geolocation")
-                        if cached_address:
-                            address_info = cached_address
-                        else:
-                            try:
-                                if not async_rules or not reverse_location:
-                                    reverse_location = (yield ("reverse", f"{lat}, {lon}"))
-                                if reverse_location:
-                                    address_info = reverse_location.raw.get('address', {})
-                                    # Cache the reverse geocoding result
-                                    bot.db_manager.cache_json(reverse_cache_key, address_info, "geolocation", cache_hours=720)
-                            except:
-                                address_info = {}
-                    return lat, lon, address_info
+            # If result is in default country and is obscure, skip it and try with default country/state
+            if result_in_default_country and is_obscure_location:
+                # Fall through to try with default country/state
+                pass
+            else:
+                # Use the international result (either not in default country, or is a proper city match)
+                bot.db_manager.cache_geocoding(city_clean, location.latitude, location.longitude)
+                lat, lon = location.latitude, location.longitude
+
+                address_info = None
+                if include_address_info:
+                    # Check cache for reverse geocoding result
+                    reverse_cache_key = _reverse_cache_key(bot, lat, lon)
+                    cached_address = bot.db_manager.get_cached_json(reverse_cache_key, "geolocation")
+                    if cached_address:
+                        address_info = cached_address
+                    else:
+                        try:
+                            if not async_rules or not reverse_location:
+                                reverse_location = (yield ("reverse", f"{lat}, {lon}"))
+                            if reverse_location:
+                                address_info = reverse_location.raw.get('address', {})
+                                # Cache the reverse geocoding result
+                                bot.db_manager.cache_json(reverse_cache_key, address_info, "geolocation", cache_hours=720)
+                        except:
+                            address_info = {}
+                return lat, lon, address_info
 
         # Try with default state (fallback for US cities when no country specified).
         # Skip when default_state is empty (e.g. non-US default_country or key unset).
