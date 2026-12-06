@@ -455,8 +455,11 @@ class CommandManager:
         return wait
 
     async def _check_rate_limits(
-        self, skip_user_rate_limit: bool = False, rate_limit_key: str | None = None,
+        self,
+        skip_user_rate_limit: bool = False,
+        rate_limit_key: str | None = None,
         channel: str | None = None,
+        skip_channel_rate_limit: bool = False,
     ) -> tuple[bool, str]:
         """Check all rate limits before sending.
 
@@ -467,6 +470,8 @@ class CommandManager:
             skip_user_rate_limit: If True, skip the user rate limiter check (for automated responses).
             rate_limit_key: Optional key for per-user rate limit (e.g. from get_rate_limit_key(message)).
             channel: Optional channel name for per-channel rate limit check.
+            skip_channel_rate_limit: If True, skip the per-channel rate limiter check
+                (for continuation chunks of an already-admitted multi-part send).
 
         Returns:
             Tuple[bool, str]: A tuple containing:
@@ -490,8 +495,8 @@ class CommandManager:
                         return False, f"Rate limited. Wait {wait_time:.1f} seconds"
                     return False, ""
 
-        # Per-channel rate limit
-        if channel:
+        # Per-channel rate limit (skipped for continuation chunks of a multi-part send)
+        if channel and not skip_channel_rate_limit:
             ch_limiter = getattr(self.bot, 'channel_rate_limiter', None)
             if ch_limiter and not ch_limiter.can_send(channel):
                 wait_time = ch_limiter.time_until_next(channel)
@@ -1415,6 +1420,7 @@ class CommandManager:
         scope: str | None = None,
         timestamp: datetime | None = None,
         _skip_length_guard: bool = False,
+        skip_channel_rate_limit: bool = False,
     ) -> bool:
         """Send a channel message using meshcore_py (optional flood scope).
 
@@ -1445,6 +1451,7 @@ class CommandManager:
                     channel, content, command_id=command_id,
                     skip_user_rate_limit=skip_user_rate_limit, rate_limit_key=rate_limit_key,
                     scope=scope, timestamp=timestamp, _skip_length_guard=_skip_length_guard,
+                    skip_channel_rate_limit=skip_channel_rate_limit,
                 ),
             )
 
@@ -1483,12 +1490,14 @@ class CommandManager:
                     rate_limit_key=rate_limit_key,
                     scope=scope,
                     timestamp=timestamp,
+                    skip_channel_rate_limit=skip_channel_rate_limit,
                 )
 
         # Check all rate limits (including per-channel)
         can_send, reason = await self._check_rate_limits(
             skip_user_rate_limit=skip_user_rate_limit, rate_limit_key=rate_limit_key,
             channel=channel,
+            skip_channel_rate_limit=skip_channel_rate_limit,
         )
         if not can_send:
             if reason:
@@ -1618,13 +1627,16 @@ class CommandManager:
         rate_limit_key: str | None = None,
         scope: str | None = None,
         timestamp: datetime | None = None,
+        skip_channel_rate_limit: bool = False,
     ) -> bool:
         """Send multiple channel messages with rate-limit spacing between chunks.
 
         Uses bot_tx_rate_limiter and configured bot_tx_rate_limit_seconds so each
         chunk after the first is spaced correctly. For the first chunk, uses the
-        provided skip_user_rate_limit and rate_limit_key; subsequent chunks
-        always use skip_user_rate_limit=True so automated multi-part sends work.
+        provided skip_user_rate_limit, rate_limit_key and skip_channel_rate_limit;
+        subsequent chunks always skip user and per-channel rate limits so
+        continuation parts of an already-admitted multi-part send are not dropped
+        by the channel cooldown recorded by chunk 1.
 
         Args:
             channel: Channel name to send to.
@@ -1634,6 +1646,7 @@ class CommandManager:
             rate_limit_key: Optional key for per-user rate limit on first chunk only.
             scope: Optional flood scope for send (see send_channel_message).
             timestamp: Optional timestamp applied to every chunk.
+            skip_channel_rate_limit: If True, skip per-channel rate limit for first chunk too (default False).
 
         Returns:
             bool: True if all chunks were sent successfully, False on first failure.
@@ -1647,6 +1660,7 @@ class CommandManager:
                 await asyncio.sleep(sleep_time)
             skip_first = skip_user_rate_limit if i == 0 else True
             key_first = rate_limit_key if i == 0 else None
+            skip_channel_first = skip_channel_rate_limit if i == 0 else True
             success = await self.send_channel_message(
                 channel,
                 chunk,
@@ -1658,6 +1672,7 @@ class CommandManager:
                 # Chunks are already sized to the budget; re-running the guard
                 # here would only risk splitting them a second time.
                 _skip_length_guard=True,
+                skip_channel_rate_limit=skip_channel_first,
             )
             if not success:
                 self.logger.warning(

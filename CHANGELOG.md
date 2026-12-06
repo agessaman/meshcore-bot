@@ -40,6 +40,8 @@ semantic versioning.
 
 ### Fixed
 
+- Multi-part channel messages sent through `send_channel_messages_chunked` (including oversized replies split by the channel length guard) no longer lose chunks after the first when a per-channel rate limit (`[Channels] channel_rate_limits`) is configured for that channel. Chunk 1 recorded a send on the channel limiter and chunk 2 was then rejected by that same cooldown; continuation chunks now skip the per-channel rate-limit check while still enforcing it on chunk 1 and keeping TX spacing between chunks.
+
 - Weather lookups honor Canadian province abbreviations and country qualifiers. Queries such as `wx Victoria, BC` and `wx Victoria, CAN` search in Canada. If a qualified lookup fails, the bot reports that it could not find the location.
 
 - A `path` reply that needed two messages could go out as three. The path command split its reply to the channel byte budget but didn't count the `...` marker it appends to each split part, so a part that nearly filled the budget went over once the marker was added and the send layer split it again with its own `(1/2)`/`(2/2)` numbering. The split now leaves room for the marker.
