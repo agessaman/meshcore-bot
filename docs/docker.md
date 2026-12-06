@@ -428,9 +428,9 @@ Try these solutions:
 
 For production deployments:
 
-1. **Use specific image tags** instead of `latest`:
+1. **Use specific image tags** instead of `latest`. Release images are tagged with the version, without a leading `v`, and with its minor series, which follows patch releases:
    ```yaml
-   image: ghcr.io/your-username/meshcore-bot:v1.3.0
+   image: ghcr.io/agessaman/meshcore-bot:1.3.0   # or :1.3
    ```
 
 2. **Set resource limits** in `docker-compose.yml`:
