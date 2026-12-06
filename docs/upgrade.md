@@ -4,6 +4,52 @@ This document describes changes that may affect users upgrading from previous ve
 
 For the full release history, see [CHANGELOG.md](https://github.com/agessaman/meshcore-bot/blob/main/CHANGELOG.md).
 
+## Upgrading from v1.2.0 to v1.3.0
+
+v1.3.0 adds features and fixes without removing any configuration key, command or service plugin. Existing configuration files continue to work. Back up `config.ini`, `local/` and the bot database before upgrading, then use the normal installer or container update path. Read **Behavior changes** below: `gwx` now obeys its own settings, and weather units follow one rule.
+
+### Dependencies and database
+
+- `pytz` 2026.2 or newer is now required, so British Columbia's permanent UTC−7 is right in `[Bot] timezone` and weather times. The installer and container images pick it up; a hand-managed virtualenv needs `pip install -U pytz`.
+- `tzfpy` is a new optional extra (`pip install .[tz]`) that gives MET Norway replies their real local time zone. The Docker images and `install-service.sh` install it; without it, times come from a longitude estimate.
+- `install-service.sh` now installs the profanity filter and geocoding extras on every run, including `--update-venv`. Pass `--no-extras` to skip them.
+- Migration 25 adds inbound SNR columns to `neighbor_links` and `neighbor_observations`. It runs on first start and is additive.
+
+### Database safety
+
+- **The bot repairs a corrupted database on its own.** At startup it checks each database; a corrupt file and its `-wal`/`-shm` sidecars are moved aside as `<name>.corrupt-<timestamp>`, and the newest valid backup is restored (or an empty database is created when there is none). Nothing is deleted. Set `[Bot] db_auto_recover = false` to stop at startup with manual steps instead.
+- **Corruption found while running restarts the bot** with exit status 75, so the startup check can run. The shipped systemd unit, launchd plist and Docker compose file all restart on it; a custom supervisor that treats only status 1 as a failure needs to restart on 75 too.
+- WAL databases now use `synchronous = NORMAL` and keep one idle connection open, which cuts SD-card writes sharply. A power cut can lose the last few seconds of writes but cannot corrupt the database. `[Bot]`/`[Web_Viewer] sqlite_synchronous = FULL` restores the old level.
+- Keep databases on a local disk. On NFS, SMB, Unraid's `/mnt/user` and other network or FUSE mounts, use `[Bot] sqlite_journal_mode = DELETE`.
+
+### Configuration
+
+All new keys are optional, and leaving them unset keeps v1.2.0 behavior unless noted under **Behavior changes**.
+
+- `[Weather] weather_provider` takes `noaa`, `openmeteo`, `metno` or `eccc`, and `[Weather] alerts_provider` (default `auto`) takes `nws`, `eccc`, `dwd`, `meteoalarm` or `none`. `[Weather] failover_provider` (default `none`) names a second forecast provider for when the first one fails. See [Weather providers](weather-providers.md).
+- `[MatrixBridge]` is a new service that relays mapped channels to Matrix rooms. See [Matrix bridge](matrix-bridge.md).
+- `[Bot] sqlite_journal_mode`, `sqlite_busy_timeout_ms`, `sqlite_foreign_keys`, `db_auto_recover` and `sqlite_synchronous` are documented in `config.ini.example`.
+- `[Web_Viewer] packet_stream_flush_interval_seconds` (default 2) and `packet_stream_enabled` control the realtime page's packet log.
+- **Deprecated:** `[Plugin_Overrides] wx = wx_international` still works but logs a warning. Use `[Weather] weather_provider = openmeteo` instead.
+
+### Behavior changes
+
+- **`gwx` is a normal command.** It honors `[Gwx_Command] enabled`, `channels`, `aliases` and cooldown. If you set `[Gwx_Command] enabled = false` and `gwx` answered anyway, it now stays off.
+- **`gwx` picks its own provider:** `[Gwx_Command] weather_provider`, then `openmeteo`, then `[Weather] weather_provider`. Without a `[Gwx_Command]` provider it still answers from Open-Meteo.
+- **`wx` on Open-Meteo has its own cooldown and channel list** from `[Wx_Command]`, instead of sharing `gwx`'s.
+- **Weather units follow one rule:** the command's section (`[Wx_Command]`, `[Gwx_Command]`) when it sets a unit key, then `[Weather]`. A `gwx` that used to read units from `[Wx_Command]` now reads `[Gwx_Command]`, then `[Weather]`. Temperatures, wind and visibility round to the nearest whole number instead of being cut off.
+- **Weather alert pushes carry the alert's text instead of a link** when it fits, and are sized to the alerts channel's byte budget. When a link is sent, it opens the readable alert instead of a `.cap` file.
+- **Long channel replies keep all their parts** under a per-channel rate limit: continuation parts no longer wait out the channel cooldown.
+- **The settings page masks more secrets.** The Telegram bot token, webhook secret token, MQTT weather password and Forecast.Solar API key now show as saved password fields, and keys set only in `[DEFAULT]` no longer appear in a card's raw values.
+- The realtime page's packet log commits every 2 seconds instead of every half second.
+
+### Local plugins and scripts
+
+- `gwx`'s class moved to `modules/commands/gwx_command.py` as `GwxCommand`. `modules.commands.alternatives.wx_international.GlobalWxCommand` still imports.
+- `wx` and `gwx` share `get_weather_for_location(location, location_type, forecast_type='default', num_days=7, message=None, using_companion_location=False)`. A plugin that called `gwx`'s old form passes a location type second (`"city"` for a place name).
+- `gwx`'s Open-Meteo forwarders (`get_open_meteo_weather`, `format_tomorrow_forecast`, `format_multiday_forecast`, `metric_distance` and the unit and model properties) emit a `DeprecationWarning` and are removed in 1.4. Use `cmd.provider`.
+- `send_channel_message` and `send_channel_messages_chunked` take `skip_channel_rate_limit`; chunked sends set it for continuation parts.
+
 ## Upgrading from v1.1.0 to v1.2.0
 
 v1.2.0 adds features and fixes without removing or renaming any configuration key, command or service plugin. Existing configuration files continue to work. Back up `config.ini`, `local/` and the bot database before upgrading, then use the normal installer or container update path. Read **Web viewer access** and **Behavior changes** below before you upgrade: one changes who can see the viewer, and a few change what goes on air.
@@ -259,8 +305,7 @@ database migration, copies relative-path databases coherently, rewrites the migr
 configuration, builds a fresh virtual environment, and restarts a service that was
 active before the upgrade.
 
-Add `--install-extras` to install the optional profanity-filter and geocoding
-packages without being prompted, which is what you want for an unattended upgrade.
+The installer also installs the optional profanity-filter and geocoding packages without prompting. Add `--no-extras` to leave them out.
 
 Before upgrading, keep a separate backup of your configuration and database. The
 installer preserves:
@@ -306,7 +351,7 @@ country and US-state normalization:
 pip install -e ".[geo]"
 ```
 
-The standalone installer also offers the geocoding extras interactively.
+`install-service.sh` installs the geocoding extras by default; pass `--no-extras` to skip them.
 
 ### Optional Sender-Language Detection
 

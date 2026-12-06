@@ -69,6 +69,12 @@
         flatbuffers
       ];
 
+      # Every openmeteo-sdk release pins flatbuffers to the exact version its
+      # generated reader code was built with (==25.9.23 as of 1.30.0), and
+      # nixpkgs moves past it. The flatbuffers runtime reads buffers from older
+      # generated code, so the pin can be relaxed.
+      pythonRelaxDeps = ["flatbuffers"];
+
       doCheck = false;
     };
     openmeteo-requests = pkgs.python3Packages.buildPythonPackage rec {
@@ -149,19 +155,28 @@
           aiohttp
           aiohttp-retry
           aiomqtt
+          aiosqlite
+          apscheduler
           bleak
           colorlog
           feedparser
           flask
+          flask-compress
           flask-socketio
           geopy
           meshcore
           pyserial
           python-dateutil
+          # Offsets come from this package's tz data, so they follow flake.lock:
+          # British Columbia's permanent UTC-7 needs a nixpkgs with pytz 2026.2
+          # or newer.
           pytz
           requests
           requests-cache
           schedule
+          # The Nix stand-in for tzfpy, which nixpkgs does not carry: the weather
+          # time zone helper tries tzfpy first and falls back to this.
+          timezonefinder
           cryptography
           paho-mqtt
           urllib3

@@ -79,7 +79,7 @@ STANDARD_SERVICE_KEYS = frozenset({
 })
 
 # Mesh channel → external target mappings in bridge service sections.
-BRIDGE_SECTIONS = frozenset({"DiscordBridge", "TelegramBridge"})
+BRIDGE_SECTIONS = frozenset({"DiscordBridge", "TelegramBridge", "MatrixBridge"})
 BRIDGE_CHANNEL_KEY_PREFIX = "bridge."
 
 # User-defined announcement triggers in Announcements_Command.
@@ -164,6 +164,11 @@ SECTIONS: dict[str, SectionMeta] = {
         "enabled": KeyMeta(type="bool"),
         "db_path": KeyMeta(),
         "local_dir_path": KeyMeta(),
+        "db_auto_recover": KeyMeta(type="bool", default="true"),
+        "sqlite_busy_timeout_ms": KeyMeta(type="int", default="30000"),
+        "sqlite_foreign_keys": KeyMeta(type="bool", default="true"),
+        "sqlite_journal_mode": KeyMeta(default="WAL"),
+        "sqlite_synchronous": KeyMeta(),
         # Advanced tuning knobs the code reads but config.ini.example does not
         # show. Listed here so unknown-key validation doesn't flag them; see
         # tests/test_config_schema_sync.py::test_every_config_read_key_is_known.
@@ -199,10 +204,13 @@ SECTIONS: dict[str, SectionMeta] = {
         # Advanced; read by the viewer but not shown in config.ini.example.
         "cors_allowed_origins": KeyMeta(),
         "packet_stream_write_queue_max": KeyMeta(type="int", default="1000"),
+        "packet_stream_flush_interval_seconds": KeyMeta(type="float", default="2"),
+        "packet_stream_enabled": KeyMeta(type="bool", default="true"),
         "restore_max_bytes": KeyMeta(type="int"),
         "sqlite_busy_timeout_ms": KeyMeta(type="int", default="60000"),
         "sqlite_foreign_keys": KeyMeta(type="bool", default="true"),
         "sqlite_journal_mode": KeyMeta(default="WAL"),
+        "sqlite_synchronous": KeyMeta(),
         "mesh_graph_cache_seconds": KeyMeta(type="int", default="30"),
         # Dashboard snapshot refresher — moves the landing page's aggregate
         # queries off the request path and accumulates trends that outlive the

@@ -1,5 +1,11 @@
 # Changelog
 
+## 1.3.0
+
+### Changed
+
+- Runs MeshCore Bot 1.3.0: a Matrix bridge, automatic database corruption recovery, more weather providers with failover, and fewer SD-card writes. The add-on itself is unchanged; see the bot's [changelog](https://github.com/agessaman/meshcore-bot/blob/main/CHANGELOG.md#130---2026-12-06) for everything in this release.
+
 ## 1.2.0
 
 ### Added

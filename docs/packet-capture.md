@@ -311,7 +311,7 @@ independent of this setting.
   "model": "Heltec V3",
   "firmware_version": "v3.1.2",
   "radio": "915000000,250,9,8",
-  "client_version": "meshcore-bot/v1.2.0",
+  "client_version": "meshcore-bot/v1.3.0",
   "stats": {
     "packets_received": 1234,
     "packets_sent": 567
@@ -509,6 +509,14 @@ neighbors
 It acknowledges immediately and reports the result in a second DM once the window
 closes. Enabled via `[Neighbors_Command]`; add `neighbors` to
 `[Admin_ACL] admin_commands` to restrict it, since a cycle spends airtime.
+
+The discover request goes out `settle_seconds` (default 5) after the
+acknowledgement. Until then, the repeaters around you are still repeating your
+request and the bot's reply, and those are the repeaters discovery asks: one
+that is transmitting can't hear the discover request, and its answer can collide
+with the echoes. Without the pause a manual cycle can find no neighbors at all,
+while the scheduled one, with nothing on the air around it, finds them. Set it in
+`[Neighbors_Command]`, from 0 to 30 seconds.
 
 Two guards keep the airtime bounded. Both live in the service rather than in the
 command, because what is being rationed belongs to the whole mesh and every

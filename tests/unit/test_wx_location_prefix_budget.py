@@ -12,6 +12,8 @@ import configparser
 from unittest.mock import Mock, patch
 
 from modules.commands.wx_command import WxCommand
+from modules.weather_providers.alerts_nws import NwsAlertsProvider
+from modules.weather_providers.noaa import NoaaProvider
 
 # Emoji-dense body in the shape the gwx formatter produces: 112 characters but
 # 136 bytes, because °F, ☀️, 💨, 💧, 👁️ and 📊 all cost more than one byte.
@@ -61,7 +63,9 @@ class TestLocationPrefixIsReserved:
 
         The real formatters trim to the max_length they are handed; a stub that
         ignored it would make the end-to-end assertion vacuous. Returns
-        (result, budget_handed_to_the_formatter, body_it_returned).
+        (result, budget_handed_to_the_formatter, body_it_returned). Reverse
+        geocoding is stubbed too, so the location prefix never depends on a
+        live geocoder answering.
         """
         seen = {}
 
@@ -76,9 +80,11 @@ class TestLocationPrefixIsReserved:
         with patch.object(
             WxCommand, "get_max_message_length", Mock(return_value=budget)
         ), patch.object(
-            WxCommand, "get_noaa_weather", Mock(side_effect=fake_get_noaa_weather)
+            WxCommand, "_coordinates_to_location_string", Mock(return_value="Lockhart, TX")
         ), patch.object(
-            WxCommand, "get_weather_alerts_noaa", Mock(return_value=WxCommand.NO_ALERTS)
+            NoaaProvider, "get_noaa_weather", Mock(side_effect=fake_get_noaa_weather)
+        ), patch.object(
+            NwsAlertsProvider, "get_weather_alerts_noaa", Mock(return_value=WxCommand.NO_ALERTS)
         ):
             result = cmd._get_weather_for_location_sync(
                 "30.8,-97.6", "coordinates", message=Mock()

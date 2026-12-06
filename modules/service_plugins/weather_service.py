@@ -16,6 +16,7 @@ import xml.dom.minidom
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from typing import Any, Optional
+from urllib.parse import urlsplit
 
 import ephem
 import requests
@@ -1611,11 +1612,19 @@ class WeatherService(BaseServicePlugin):
                 link_type = link_elem.getAttribute("type") or ""
                 link_rel = link_elem.getAttribute("rel") or ""
 
-                # Prefer HTML links
-                if "text/html" in link_type or link_rel == "alternate":
+                # A link is a CAP/XML file regardless of its rel attribute;
+                # NWS ATOM entries mark their .cap link as rel="alternate".
+                href_path = urlsplit(href).path.lower()
+                is_cap_link = (
+                    "cap+xml" in link_type
+                    or href_path.endswith(".cap")
+                    or href_path.endswith(".xml")
+                )
+                if not is_cap_link and ("text/html" in link_type or link_rel == "alternate"):
                     html_link_url = href
-                # Track CAP XML links as fallback
-                elif "cap+xml" in link_type or href.endswith(".cap") or "/alerts/" in href:
+                elif is_cap_link:
+                    cap_link_url = href
+                elif "/alerts/" in href:
                     cap_link_url = href
 
             # Use HTML link if available, otherwise fall back to first link or CAP link
@@ -1653,13 +1662,24 @@ class WeatherService(BaseServicePlugin):
             return None
 
     async def _format_alert_compact(self, alert: dict[str, Any], include_details: bool = True) -> str:
-        """Format a single alert compactly, appending a shortened link if it fits.
+        """Format a single alert compactly, preferring readable text over a link.
 
-        Shares its formatting with ``!wx alerts`` via ``modules.alert_format``;
-        only the link shortening (which needs async work) lives here.
+        Order of preference:
+          1. The alert's own text (the ``* WHAT...`` sentence from the
+             summary, else the NWS headline with "IN EFFECT..." boilerplate
+             stripped).
+          2. A shortened link — only if there is no usable text and the
+             message still has room.
+          3. A bare result, with a "🔗" hint appended if a link exists
+             but nothing fits.
+
+        Shares its base formatting with ``!wx alerts`` via
+        ``modules.alert_format``; only the extra work (async link
+        shortening) lives here.
 
         Args:
-            alert: Alert dict with event, event_type, severity, expires, office, etc.
+            alert: Alert dict with event, event_type, severity, expires,
+                office, summary, nws_headline, link, etc.
             include_details: If True, include location, expiration time and office.
 
         Returns:
@@ -1671,19 +1691,83 @@ class WeatherService(BaseServicePlugin):
         if not include_details:
             return result
 
+        # The channel frame is measured in UTF-8 bytes, so size everything
+        # against the alerts channel's real body budget in bytes: the severity
+        # emoji and the °/… characters each cost more than one.
+        mesh_limit = self._alert_body_budget()
+
+        def fits(text: str) -> bool:
+            return len(text.encode('utf-8')) <= mesh_limit
+
+        # --- Build the best text snippet ----------------------------------
+        snippet = ""
+
+        summary = (alert.get('summary') or '').strip()
+        # The "* WHAT..." lead sentence carries the actual impact
+        # ("Heavy snow expected...", "Travel will be difficult...").
+        what_match = re.search(
+            # The text has to start on the WHAT line (or the one after it): an
+            # empty WHAT block must not swallow the "* WHERE..." block below.
+            r'\*?\s*WHAT\.{0,3}[ \t]*\n?[ \t]*([^\s*.].*?)(?=\s*\*\s*[A-Z]{3,}|\n\s*\n|$)',
+            summary,
+            re.IGNORECASE | re.DOTALL,
+        )
+        if what_match:
+            snippet = what_match.group(1).strip()
+
+        if not snippet:
+            # Fall back to the NWS headline, dropping boilerplate like
+            # "WINTER STORM WARNING IN EFFECT FROM 8 AM FRIDAY TO..."
+            headline = (alert.get('nws_headline') or '').strip()
+            headline = re.split(r'\s+IN\s+EFFECT\b', headline, maxsplit=1,
+                                flags=re.IGNORECASE)[0].strip()
+            if headline:
+                snippet = headline
+
+        # --- Append snippet if it fits --------------------------------------
+        if snippet:
+            snippet = re.sub(r'\s+', ' ', snippet)
+            # Room for " - " separator plus the snippet
+            max_extra = mesh_limit - len(result.encode('utf-8')) - 3
+            if max_extra > 20:
+                with_snippet = f"{result} - {snippet}"
+                if not fits(with_snippet):
+                    # Cut at a word boundary and mark the truncation
+                    trimmed = snippet
+                    while trimmed and not fits(f"{result} - {trimmed}…"):
+                        cut = trimmed.rsplit(' ', 1)[0]
+                        trimmed = cut if cut != trimmed else trimmed[:-1]
+                    with_snippet = f"{result} - {trimmed.rstrip()}…" if trimmed else ""
+                if with_snippet and fits(with_snippet):
+                    return with_snippet
+
+        # --- Fallback: shortened link, only if there is room -----------------
         link_url = alert.get('link', '')
-        # Leave ~30 chars for the shortened URL inside the 130-char mesh limit.
         if link_url and len(result) < 100:
             short_url = await self._shorten_url(link_url)
             if short_url:
                 with_url = f"{result} {short_url}"
-                if len(with_url) <= 130:
-                    result = with_url
-                elif len(result) < 120:
-                    # Even shortened it does not fit; signal that a link exists.
-                    result += " 🔗"
+                if fits(with_url):
+                    return with_url
+
+        # Nothing fit; hint that more info exists online.
+        if link_url and fits(f"{result} 🔗"):
+            result += " 🔗"
 
         return result
+
+    def _alert_body_budget(self) -> int:
+        """UTF-8 byte budget for one alert push on the alerts channel."""
+        try:
+            budget = self.bot.command_manager.channel_body_budget(
+                channel=self.alerts_channel, scope=self.get_mesh_flood_scope()
+            )
+            if isinstance(budget, int) and budget > 0:
+                return budget
+        except Exception:  # noqa: BLE001 - formatting must never break a push
+            pass
+        # Conservative fallback: a long bot name with a regional flood scope.
+        return 120
 
     def _parse_iso_time(self, time_str: str) -> Optional[float]:
         """Parse ISO 8601 timestamp to Unix timestamp.

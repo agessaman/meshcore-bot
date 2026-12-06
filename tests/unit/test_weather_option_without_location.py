@@ -7,10 +7,10 @@ from unittest.mock import AsyncMock, Mock
 
 import pytest
 
-from modules.commands.alternatives.wx_international import GlobalWxCommand
+from modules.commands.gwx_command import GwxCommand
 from modules.commands.wx_command import WxCommand
 
-CLASSES = [WxCommand, GlobalWxCommand]
+CLASSES = [WxCommand, GwxCommand]
 
 
 def _cmd(cls, default_city=""):
@@ -75,9 +75,8 @@ def test_the_default_wxsim_source_answers_the_option(cls):
     cmd._get_wxsim_weather = Mock(return_value="Tomorrow: sunny")
     cmd._get_wxsim_weather_async = AsyncMock(return_value="Tomorrow: sunny")
     assert _say(cmd, f"{cmd.keywords[0]} tomorrow")
-    fetch = cmd._get_wxsim_weather_async if cls is WxCommand else cmd._get_wxsim_weather
-    call = fetch.await_args if cls is WxCommand else fetch.call_args
-    assert call.args[1:3] == ("tomorrow", 7)
+    # Both commands fetch a WXSIM source through the same off-loop wrapper.
+    assert cmd._get_wxsim_weather_async.await_args.args[1:3] == ("tomorrow", 7)
     cmd.send_response.assert_awaited_once()
 
 
@@ -122,8 +121,8 @@ def test_a_custom_source_named_like_an_option_is_that_source(cls):
 
 def test_a_refused_first_alert_message_ends_the_list():
     cmd = _cmd(WxCommand)
-    cmd._get_weather_alerts_noaa_async = AsyncMock(return_value=([{"x": 1}] * 3, 3))
-    cmd._format_alert_full = Mock(side_effect=lambda alert, index: "x" * 100)
+    cmd.alerts_provider._get_weather_alerts_noaa_async = AsyncMock(return_value=([{"x": 1}] * 3, 3))
+    cmd.alerts_provider._format_alert_full = Mock(side_effect=lambda alert, index: "x" * 100)
     cmd.get_max_message_length = Mock(return_value=130)
     cmd.send_response = AsyncMock(return_value=False)
     message = SimpleNamespace(content="wx", sender_id="u", sender_pubkey="pk", channel="general", is_dm=False)

@@ -83,7 +83,7 @@ class WebhookService(BaseServicePlugin):
          "help": "127.0.0.1 = localhost only (recommended); 0.0.0.0 = any interface."},
         {"key": "port", "label": "Listen port", "type": "int", "min": 1, "max": 65535, "default": 8765,
          "help": "Must not conflict with the web viewer port."},
-        {"key": "secret_token", "label": "Secret token", "type": "str", "default": "",
+        {"key": "secret_token", "label": "Secret token", "type": "password", "default": "",
          "help": "If set, requests must include it via 'Authorization: Bearer' or 'X-Webhook-Token'. "
                  "Empty disables auth (not recommended)."},
         {"key": "max_message_length", "label": "Max message length", "type": "int", "min": 1, "default": 200,

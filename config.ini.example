@@ -244,6 +244,25 @@ auto_manage_contacts = device
 # Default: meshcore_bot.db
 db_path = meshcore_bot.db
 
+# Keep databases on a local disk. If the database must live on a network share
+# (NFS, SMB, or a NAS mount), set sqlite_journal_mode = DELETE: WAL needs shared
+# memory and locking that network filesystems do not provide reliably.
+#
+# Automatically quarantine a corrupt database at startup and restore the newest
+# backup that passes validation, or create a fresh database when none does.
+# The damaged file is kept as <db>.corrupt-<timestamp>. Default: true
+#db_auto_recover = true
+#
+# SQLite journal mode. Default: WAL (use DELETE on a network share; see above)
+#sqlite_journal_mode = WAL
+#
+# SQLite synchronous level: OFF, NORMAL, FULL, or EXTRA. Unset uses NORMAL with
+# WAL and FULL with any other journal mode. NORMAL with WAL syncs only at
+# checkpoints instead of on every commit, which spares SD cards and flash; a
+# power cut can lose the last few seconds of writes but cannot corrupt the
+# database. Set FULL to sync every commit.
+#sqlite_synchronous =
+
 # Local plugins directory (optional)
 # Directory containing commands/, service_plugins/, and optional config.ini.
 # Relative paths are resolved from the bot root; absolute paths used as-is.
@@ -527,11 +546,11 @@ admin_commands = repeater,webviewer,reload,channelpause,neighbors
 # The alternative_file_name should be the name of a Python file (without .py extension)
 # in the modules/commands/alternatives/ directory
 #
-# Example: To use an alternative weather plugin for international users:
-# wx = wx_international
+# Example: ping = my_ping replaces the ping command with the plugin from
+# modules/commands/alternatives/my_ping.py
 #
-# This will replace the default wx command with the plugin from
-# modules/commands/alternatives/wx_international.py
+# wx = wx_international is deprecated: set [Weather] weather_provider = openmeteo
+# instead (see docs/weather-providers.md).
 #
 # Note: The alternative plugin must have the same 'name' metadata as the command
 # it's replacing, or the override will use the alternative plugin's name instead.
@@ -971,13 +990,43 @@ prefix_best_location_radius_km = 50
 prefix_best_do_not_suggest =
 [Weather]
 # NOTE: Unit settings are used by both the wx and gwx commands and Weather_Service plugin
+# What each forecast and alert provider covers, and which combination to pick where:
+# docs/weather-providers.md
 
 # Weather provider selection
-# Options: noaa, openmeteo
+# Options: noaa, openmeteo, metno, eccc
 #   noaa: Use NOAA API (US-focused, better for US locations, includes weather alerts)
 #   openmeteo: Use Open-Meteo API (global coverage, works worldwide)
+#   metno: Use MET Norway Locationforecast (global coverage, no alerts)
+#   eccc: Use Environment Canada city pages (Canada, nearest city within 150 km)
 # Default: noaa
 weather_provider = noaa
+
+# Weather alerts provider selection, chosen separately from the forecast provider
+# Options: auto, none, nws, meteoalarm, eccc, dwd
+#   auto: nws when weather_provider = noaa, eccc when it is eccc, no alerts otherwise
+#   none: never send weather alerts
+#   nws: Use NWS alerts (US coverage only)
+#   meteoalarm: Use Meteoalarm alerts (Europe; needs meteoalarm_token below)
+#   eccc: Use Environment Canada alerts (Canada; works with any forecast provider)
+#   dwd: Use German weather service alerts via Bright Sky (Germany; no key needed)
+# Default: auto
+alerts_provider = auto
+
+# Meteoalarm API token, needed only with alerts_provider = meteoalarm
+# Request one from the MeteoGate developer portal (devportal.meteogate.eu): sign in, then "Create API Key".
+# The data is CC BY 4.0, provided by EUMETNET members.
+#meteoalarm_token =
+
+# Meteoalarm API base URL, needed only with alerts_provider = meteoalarm
+# Leave the default for MeteoGate tokens. Direct re-user tokens from api.meteoalarm.org/register
+# need meteoalarm_api_url = https://api.meteoalarm.org/edr/v1
+#meteoalarm_api_url = https://api.meteogate.eu/warnings
+
+# MET Norway User-Agent, used only with weather_provider = metno
+# The API's terms ask for an identifying agent with contact information. Leave unset to send
+# the bot's own name and version; set it to your own contact if you run a modified bot.
+#metno_user_agent =
 
 # Open-Meteo model selection (used by gwx and Weather_Service when provider is openmeteo)
 # Leave unset to default to "best_match"
@@ -1005,12 +1054,26 @@ default_country = US
 # Default: false (show usage instead)
 use_bot_location_when_no_location = false
 
-# Only with weather_provider = noaa: when a place is outside NWS (weather.gov) coverage,
-# answer wx from Open-Meteo (as gwx would) instead of replying with an error.
-# NWS timeouts and server errors still reply with an error. Ignored with
-# weather_provider = openmeteo, where wx already uses Open-Meteo for everything.
+# Only with weather_provider = noaa or eccc: when a place is outside the provider's coverage
+# (outside the US for NWS, or more than 150 km from a Canadian city page for Environment
+# Canada), answer wx from Open-Meteo (as gwx would) instead of replying with an error.
+# Provider timeouts and server errors are failover_provider's job (below). Ignored with
+# weather_provider = openmeteo or metno, which already cover the whole world.
 # Default: false
 openmeteo_fallback = false
+
+# Failover forecast provider for wx and gwx: when the weather provider fails (a timeout, a
+# server error, an unreadable answer), the request is answered from this provider instead of
+# replying with an error. The reply keeps the weather provider's units and location label.
+# A place outside the weather provider's coverage is not a failure; openmeteo_fallback covers that.
+# If the failover fails too, the reply is the weather provider's own error.
+# With weather_provider = noaa, NWS alerts are not added to a failover reply, since they come
+# from the service that just failed. gwx answers from Open-Meteo by default, so with
+# failover_provider = openmeteo only wx fails over. The weather service plugin does not use this setting.
+# Options: none, noaa, openmeteo, metno, eccc (the same values as weather_provider)
+# Example: weather_provider = openmeteo with failover_provider = metno
+# Default: none
+failover_provider = none
 
 # When true, wx and gwx name the place in every reply a place is found for ("Lake Stevens, WA: ...").
 # When false, they name it only when it adds information: a city outside default_state or
@@ -1735,13 +1798,33 @@ url_timeout = 10
 [Wx_Command]
 enabled = true
 
-# Units come from [Weather] temperature_unit / wind_speed_unit. Set these
-# only to give wx (NOAA and WXSIM) different units from the other weather
-# commands; when set, they win for wx.
+# Forecast provider for wx alone. Leave unset to use [Weather] weather_provider.
+# Options: noaa, openmeteo, metno, eccc
+# weather_provider = noaa
+
+# Units come from [Weather] temperature_unit / wind_speed_unit /
+# precipitation_unit. Set these only to give wx different units from the other
+# weather commands; when set, they win for wx, whatever the provider.
 # temperature_unit = fahrenheit
 # wind_speed_unit = mph
+# precipitation_unit = inch
 # channels =
 # aliases = comma-separated additional trigger words, e.g.: aliases = weather, w
+
+[Gwx_Command]
+enabled = true
+
+# Forecast provider for gwx alone. Leave unset to use the command's own default
+# (openmeteo), then [Weather] weather_provider.
+# Options: noaa, openmeteo, metno, eccc
+# weather_provider = openmeteo
+
+# Units come from [Weather], as for wx. Set these only to give gwx its own.
+# temperature_unit = celsius
+# wind_speed_unit = kmh
+# precipitation_unit = mm
+# channels =
+# aliases = comma-separated additional trigger words, e.g.: aliases = globalweather, gwxa
 
 # =============================================================================
 # Background service plugins (*_Service sections, alphabetical)
@@ -1821,6 +1904,11 @@ enabled = true
 # Worth adding to Admin_ACL admin_commands, since a cycle spends airtime.
 enabled = true
 # channels =
+# Seconds to wait after acknowledging before sending the discover request
+# (0-30, default 5). Nearby repeaters are still repeating the request and the
+# reply for a few seconds, and a repeater that is transmitting can't hear
+# discovery; without a pause, a manual cycle can come back with no neighbors.
+# settle_seconds = 5
 [Test_Command]
 enabled = true
 # Require minimum path byte length before responding to test/t
@@ -2028,6 +2116,20 @@ mesh_graph_cache_seconds = 30
 # them to real columns rather than rewriting the whole table at once, which on
 # an SD-card Pi would stall the bot for minutes. Set to 0 to disable.
 # dashboard_packet_backfill_rows = 2000
+
+# Packet stream: the bot stores each packet, message, and command reply in the
+# packet_stream table for the realtime page and the dashboard's packet tiles.
+# Queued rows are committed together this often. The realtime page polls every
+# 2 seconds, so shorter intervals only add disk writes. Range 0.1 to 60.
+# packet_stream_flush_interval_seconds = 2
+#
+# false: stop writing packet_stream. The realtime page and the dashboard's
+# packet tiles then show no new packets. Useful when nothing reads the viewer
+# and the database is on an SD card.
+# packet_stream_enabled = true
+#
+# SQLite synchronous level for viewer connections; see [Bot] sqlite_synchronous.
+# sqlite_synchronous =
 
 # Optional timeout overrides for web viewer integration (seconds)
 # edge_post_timeout_sec = 1.0
@@ -2820,6 +2922,43 @@ enabled = false
 # See docs/telegram-bridge.md for setup
 # bridge.Public = @YourChannelName
 # bridge.emergency = -1001234567890
+
+[MatrixBridge]
+# Enable Matrix bridge service
+# Posts MeshCore channel messages to Matrix rooms via the Client-Server API (one-way, read-only)
+# true: Enable Matrix bridge
+# false: Matrix bridge disabled (default)
+enabled = false
+
+# IMPORTANT: Direct messages (DMs) are NEVER bridged to Matrix (hardcoded for privacy)
+# Only unencrypted rooms are supported; end-to-end encrypted rooms are out of scope.
+
+# Base URL of your Matrix homeserver (no trailing slash needed). HTTPS is required
+# except for localhost/127.0.0.1. Example: https://matrix.org
+# homeserver = https://matrix.org
+
+# Access token for the bot's Matrix account. Can also be set via MATRIX_ACCESS_TOKEN
+# env var (env takes precedence). Never put the token in a bridge.* mapping.
+# The bot account must already be joined to every room below.
+# access_token = syt_...
+
+# Optional: max message length (1-4000). Long messages are truncated. Default: 4000
+# max_message_length = 4000
+
+# Profanity handling for bridged message content and usernames: drop (default), censor, or off
+# drop = do not bridge messages that contain profanity; censor = replace with **** and bridge; off = no filtering
+# filter_profanity = drop
+
+# Bridge the bot's own channel responses (e.g. command replies) to Matrix. true (default) = bridge; false = only bridge other users' messages
+# bridge_bot_responses = true
+
+# Channel mappings: bridge.<meshcore_channel> = <room_id>[, <room_id>...]
+# Room IDs look like !abcdef:server; aliases like #room:server are resolved at startup
+# and retried about once a minute if that fails.
+# Comma-separate several rooms to fan out one MeshCore channel.
+# See docs/matrix-bridge.md for setup
+# bridge.Public = !abcdef:matrix.org
+# bridge.emergency = #emergency:matrix.org, !ghijkl:matrix.org
 
 # =============================================================================
 # Command plugins (*_Command sections, alphabetical)

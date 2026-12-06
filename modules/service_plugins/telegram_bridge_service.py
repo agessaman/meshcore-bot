@@ -72,7 +72,7 @@ class TelegramBridgeService(ChannelBridgeBase):
 
     # Web-viewer settings schema (see modules/settings_schema.py)
     settings_schema = [
-        {"key": "api_token", "label": "Bot API token", "type": "str", "default": "",
+        {"key": "api_token", "label": "Bot API token", "type": "password", "default": "",
          "help": "Token from @BotFather. Can also be set via the TELEGRAM_BOT_TOKEN env var."},
         {"key": "parse_mode", "label": "Parse mode", "type": "enum",
          "options": [{"value": "HTML", "label": "HTML"},

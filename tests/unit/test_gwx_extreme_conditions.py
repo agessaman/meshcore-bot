@@ -5,10 +5,9 @@ from unittest.mock import Mock, patch
 
 import pytest
 
-from modules.commands.alternatives.wx_international import GlobalWxCommand
+from modules.commands.gwx_command import GwxCommand
 from modules.i18n import Translator
-
-MODULE = "modules.commands.alternatives.wx_international"
+from modules.weather_providers.openmeteo import weather_emoji
 
 
 def _gwx(temperature_unit="fahrenheit", wind_unit="mph", language="en"):
@@ -20,7 +19,7 @@ def _gwx(temperature_unit="fahrenheit", wind_unit="mph", language="en"):
     bot = Mock()
     bot.config = config
     bot.translator = Translator(language)
-    cmd = GlobalWxCommand(bot)
+    cmd = GwxCommand(bot)
     cmd.geocode_location = Mock(return_value=(1.0, 2.0, {"city": "Test City", "country_code": "fr"}, None))
     cmd._format_location_display = Mock(return_value="Test City")
     cmd.get_max_message_length = Mock(return_value=158)
@@ -51,9 +50,9 @@ def _data(cmd, **current):
 def _run(cmd, data, forecast_type="default", ok=True):
     response = Mock(ok=ok, status_code=503 if not ok else 200)
     response.json.return_value = data
-    with patch(f"{MODULE}.requests.get", return_value=response) as get:
+    with patch("requests.Session.get", return_value=response) as get:
         result = cmd._get_weather_for_location_sync(
-            "Test City", forecast_type=forecast_type, num_days=2, message=Mock()
+            "Test City", "city", forecast_type, 2, Mock(), False
         )
     get.assert_called_once()
     assert get.call_args.kwargs["params"]["temperature_unit"] == cmd.temperature_unit
@@ -95,7 +94,10 @@ def test_wind_thresholds(wind_unit, factor, label, mph, warns):
     # The threshold is 30 mph in any unit; the warning shows the speed in the reply's own unit.
     cmd = _gwx(wind_unit=wind_unit)
     result = _run(cmd, _data(cmd, wind_speed_10m=mph * factor))
-    _assert_warning(result, f"⚠️ High winds ({int(mph * factor)} {label})" if warns else None)
+    # The reply rounds to the nearest whole unit, halves away from zero; every
+    # value here is positive, so +0.5 then truncate is the same rule.
+    shown = int(mph * factor + 0.5)
+    _assert_warning(result, f"⚠️ High winds ({shown} {label})" if warns else None)
 
 
 def test_polish_warning_shows_the_replys_own_speed():
@@ -158,7 +160,7 @@ def test_warning_words_in_a_description_do_not_create_warnings():
 
 def test_warning_does_not_depend_on_a_rendered_description():
     cmd = _gwx()
-    cmd._get_weather_description = Mock(return_value="Wet")
+    cmd.provider._get_weather_description = Mock(return_value="Wet")
     _assert_warning(_run(cmd, _data(cmd, weather_code=65)), "⚠️ Heavy rain")
 
 
@@ -196,7 +198,7 @@ def test_public_weather_getter_still_returns_text():
     cmd = _gwx()
     response = Mock(ok=True)
     response.json.return_value = _data(cmd, temperature_2m=100, weather_code=99, wind_speed_10m=50)
-    with patch(f"{MODULE}.requests.get", return_value=response) as get:
+    with patch("requests.Session.get", return_value=response) as get:
         text = cmd.get_open_meteo_weather(1.0, 2.0)
     assert isinstance(text, str)
     assert "100°F" in text
@@ -206,5 +208,5 @@ def test_public_weather_getter_still_returns_text():
 def test_heavy_thunderstorm_code_has_its_own_description_and_emoji():
     # Open-Meteo documents WMO 97 as a heavy thunderstorm.
     cmd = _gwx()
-    assert cmd._get_weather_description(97) == "Heavy T-Storm"
-    assert cmd._get_weather_emoji(97) == "⛈️"
+    assert cmd.provider._get_weather_description(97) == "Heavy T-Storm"
+    assert weather_emoji(97) == "⛈️"
