@@ -63,7 +63,9 @@ class TestLocationPrefixIsReserved:
 
         The real formatters trim to the max_length they are handed; a stub that
         ignored it would make the end-to-end assertion vacuous. Returns
-        (result, budget_handed_to_the_formatter, body_it_returned).
+        (result, budget_handed_to_the_formatter, body_it_returned). Reverse
+        geocoding is stubbed too, so the location prefix never depends on a
+        live geocoder answering.
         """
         seen = {}
 
@@ -77,6 +79,8 @@ class TestLocationPrefixIsReserved:
 
         with patch.object(
             WxCommand, "get_max_message_length", Mock(return_value=budget)
+        ), patch.object(
+            WxCommand, "_coordinates_to_location_string", Mock(return_value="Lockhart, TX")
         ), patch.object(
             NoaaProvider, "get_noaa_weather", Mock(side_effect=fake_get_noaa_weather)
         ), patch.object(
