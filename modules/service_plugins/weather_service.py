@@ -16,6 +16,7 @@ import xml.dom.minidom
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from typing import Any, Optional
+from urllib.parse import urlsplit
 
 import ephem
 import requests
@@ -1613,10 +1614,11 @@ class WeatherService(BaseServicePlugin):
 
                 # A link is a CAP/XML file regardless of its rel attribute;
                 # NWS ATOM entries mark their .cap link as rel="alternate".
+                href_path = urlsplit(href).path.lower()
                 is_cap_link = (
                     "cap+xml" in link_type
-                    or href.endswith(".cap")
-                    or href.endswith(".xml")
+                    or href_path.endswith(".cap")
+                    or href_path.endswith(".xml")
                 )
                 if not is_cap_link and ("text/html" in link_type or link_rel == "alternate"):
                     html_link_url = href
@@ -1689,9 +1691,13 @@ class WeatherService(BaseServicePlugin):
         if not include_details:
             return result
 
-        # Conservative budget: the severity emoji counts as 1 char to
-        # len() but takes 4 UTF-8 bytes on the wire.
-        mesh_limit = 125
+        # The channel frame is measured in UTF-8 bytes, so size everything
+        # against the alerts channel's real body budget in bytes: the severity
+        # emoji and the °/… characters each cost more than one.
+        mesh_limit = self._alert_body_budget()
+
+        def fits(text: str) -> bool:
+            return len(text.encode('utf-8')) <= mesh_limit
 
         # --- Build the best text snippet ----------------------------------
         snippet = ""
@@ -1700,7 +1706,9 @@ class WeatherService(BaseServicePlugin):
         # The "* WHAT..." lead sentence carries the actual impact
         # ("Heavy snow expected...", "Travel will be difficult...").
         what_match = re.search(
-            r'\*?\s*WHAT\.{0,3}\s*(.+?)(?=\s*\*\s*[A-Z]{3,}|\n\s*\n|$)',
+            # The text has to start on the WHAT line (or the one after it): an
+            # empty WHAT block must not swallow the "* WHERE..." block below.
+            r'\*?\s*WHAT\.{0,3}[ \t]*\n?[ \t]*([^\s*.].*?)(?=\s*\*\s*[A-Z]{3,}|\n\s*\n|$)',
             summary,
             re.IGNORECASE | re.DOTALL,
         )
@@ -1720,14 +1728,17 @@ class WeatherService(BaseServicePlugin):
         if snippet:
             snippet = re.sub(r'\s+', ' ', snippet)
             # Room for " - " separator plus the snippet
-            max_extra = mesh_limit - len(result) - 3
+            max_extra = mesh_limit - len(result.encode('utf-8')) - 3
             if max_extra > 20:
-                trimmed = snippet[:max_extra].rstrip()
-                if len(snippet) > max_extra:
+                with_snippet = f"{result} - {snippet}"
+                if not fits(with_snippet):
                     # Cut at a word boundary and mark the truncation
-                    trimmed = trimmed.rsplit(' ', 1)[0] + "…"
-                with_snippet = f"{result} - {trimmed}"
-                if len(with_snippet) <= mesh_limit:
+                    trimmed = snippet
+                    while trimmed and not fits(f"{result} - {trimmed}…"):
+                        cut = trimmed.rsplit(' ', 1)[0]
+                        trimmed = cut if cut != trimmed else trimmed[:-1]
+                    with_snippet = f"{result} - {trimmed.rstrip()}…" if trimmed else ""
+                if with_snippet and fits(with_snippet):
                     return with_snippet
 
         # --- Fallback: shortened link, only if there is room -----------------
@@ -1736,14 +1747,27 @@ class WeatherService(BaseServicePlugin):
             short_url = await self._shorten_url(link_url)
             if short_url:
                 with_url = f"{result} {short_url}"
-                if len(with_url) <= mesh_limit:
+                if fits(with_url):
                     return with_url
 
         # Nothing fit; hint that more info exists online.
-        if link_url and len(result) <= mesh_limit - 4:
+        if link_url and fits(f"{result} 🔗"):
             result += " 🔗"
 
         return result
+
+    def _alert_body_budget(self) -> int:
+        """UTF-8 byte budget for one alert push on the alerts channel."""
+        try:
+            budget = self.bot.command_manager.channel_body_budget(
+                channel=self.alerts_channel, scope=self.get_mesh_flood_scope()
+            )
+            if isinstance(budget, int) and budget > 0:
+                return budget
+        except Exception:  # noqa: BLE001 - formatting must never break a push
+            pass
+        # Conservative fallback: a long bot name with a regional flood scope.
+        return 120
 
     def _parse_iso_time(self, time_str: str) -> Optional[float]:
         """Parse ISO 8601 timestamp to Unix timestamp.
