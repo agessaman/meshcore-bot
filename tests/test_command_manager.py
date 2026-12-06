@@ -755,12 +755,14 @@ class TestSendChannelMessagesChunked:
 
         calls = manager.send_channel_message.call_args_list
         assert len(calls) == 2
-        # First call: skip_user_rate_limit=False, rate_limit_key="user123"
+        # First call: skip_user_rate_limit=False, rate_limit_key="user123", skip_channel_rate_limit=False
         assert calls[0][1]["skip_user_rate_limit"] is False
         assert calls[0][1]["rate_limit_key"] == "user123"
-        # Second call: skip_user_rate_limit=True, rate_limit_key=None
+        assert calls[0][1]["skip_channel_rate_limit"] is False
+        # Second call: skip_user_rate_limit=True, rate_limit_key=None, skip_channel_rate_limit=True
         assert calls[1][1]["skip_user_rate_limit"] is True
         assert calls[1][1]["rate_limit_key"] is None
+        assert calls[1][1]["skip_channel_rate_limit"] is True
 
     @pytest.mark.asyncio
     async def test_chunked_returns_false_on_first_send_failure(self, cm_bot):
@@ -775,6 +777,94 @@ class TestSendChannelMessagesChunked:
 
         assert result is False
         manager.send_channel_message.assert_called_once()
+
+    @pytest.mark.asyncio
+    async def test_chunked_continuation_chunks_bypass_channel_rate_limit(self, cm_bot):
+        """Continuation chunks of an admitted multi-part send are not dropped by channel_rate_limiter."""
+        from meshcore import EventType
+
+        from modules.rate_limiter import ChannelRateLimiter
+
+        cm_bot.connected = True
+        cm_bot.meshcore = Mock()
+        cm_bot.meshcore.commands = Mock()
+        send_chan_msg = AsyncMock(return_value=Mock(type=EventType.OK, payload={}))
+        cm_bot.meshcore.commands.send_chan_msg = send_chan_msg
+        cm_bot.channel_manager = Mock()
+        cm_bot.channel_manager.get_channel_number = Mock(return_value=0)
+        cm_bot.bot_tx_rate_limiter.wait_for_tx = AsyncMock(return_value=None)
+        cm_bot.channel_rate_limiter = ChannelRateLimiter({"general": 60.0})
+        cm_bot.channel_sent_listeners = []
+        cm_bot.transmission_tracker = None
+        manager = make_manager(cm_bot)
+
+        chunks = ["part 1", "part 2", "part 3"]
+        with patch("modules.command_manager.asyncio.sleep", new=AsyncMock()):
+            result = await manager.send_channel_messages_chunked("general", chunks)
+
+        assert result is True
+        assert [call[0][1] for call in send_chan_msg.await_args_list] == chunks
+
+        # A subsequent independent send on the same channel is still rate-limited.
+        next_result = await manager.send_channel_message("general", "next message")
+        assert next_result is False
+        assert send_chan_msg.await_count == 3
+
+    @pytest.mark.asyncio
+    async def test_chunked_first_chunk_still_enforces_channel_rate_limit(self, cm_bot):
+        """A channel already cooling down still blocks chunk 1 of a new multi-part send."""
+        from meshcore import EventType
+
+        from modules.rate_limiter import ChannelRateLimiter
+
+        cm_bot.connected = True
+        cm_bot.meshcore = Mock()
+        cm_bot.meshcore.commands = Mock()
+        send_chan_msg = AsyncMock(return_value=Mock(type=EventType.OK, payload={}))
+        cm_bot.meshcore.commands.send_chan_msg = send_chan_msg
+        cm_bot.channel_manager = Mock()
+        cm_bot.channel_manager.get_channel_number = Mock(return_value=0)
+        cm_bot.bot_tx_rate_limiter.wait_for_tx = AsyncMock(return_value=None)
+        cm_bot.channel_rate_limiter = ChannelRateLimiter({"general": 60.0})
+        cm_bot.channel_rate_limiter.record_send("general")
+        cm_bot.channel_sent_listeners = []
+        cm_bot.transmission_tracker = None
+        manager = make_manager(cm_bot)
+
+        with patch("modules.command_manager.asyncio.sleep", new=AsyncMock()):
+            result = await manager.send_channel_messages_chunked("general", ["part 1", "part 2"])
+
+        assert result is False
+        send_chan_msg.assert_not_awaited()
+
+    @pytest.mark.asyncio
+    async def test_oversized_channel_message_completes_under_channel_rate_limit(self, cm_bot):
+        """Auto-split oversized channel messages send every numbered part despite channel_rate_limiter."""
+        from meshcore import EventType
+
+        from modules.rate_limiter import ChannelRateLimiter
+
+        cm_bot.connected = True
+        cm_bot.meshcore = Mock()
+        cm_bot.meshcore.commands = Mock()
+        send_chan_msg = AsyncMock(return_value=Mock(type=EventType.OK, payload={}))
+        cm_bot.meshcore.commands.send_chan_msg = send_chan_msg
+        cm_bot.channel_manager = Mock()
+        cm_bot.channel_manager.get_channel_number = Mock(return_value=0)
+        cm_bot.bot_tx_rate_limiter.wait_for_tx = AsyncMock(return_value=None)
+        cm_bot.channel_rate_limiter = ChannelRateLimiter({"general": 60.0})
+        cm_bot.channel_sent_listeners = []
+        cm_bot.transmission_tracker = None
+        manager = make_manager(cm_bot)
+
+        with patch("modules.command_manager.asyncio.sleep", new=AsyncMock()):
+            result = await manager.send_channel_message("general", "word " * 80)
+
+        assert result is True
+        sent = [call[0][1] for call in send_chan_msg.await_args_list]
+        assert len(sent) > 1
+        assert sent[0].endswith(f" (1/{len(sent)})")
+        assert sent[-1].endswith(f" ({len(sent)}/{len(sent)})")
 
 
 # ---------------------------------------------------------------------------
