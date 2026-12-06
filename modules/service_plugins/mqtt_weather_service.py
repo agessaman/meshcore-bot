@@ -48,7 +48,7 @@ class MqttWeatherService(BaseServicePlugin):
          "help": "INSECURE — accept any broker certificate. Only for self-signed brokers on a trusted network; "
                  "leave off so the broker's certificate and hostname are verified."},
         {"key": "username", "label": "Username", "type": "str", "default": "", "help": "Broker username (optional)."},
-        {"key": "password", "label": "Password", "type": "str", "default": "", "help": "Broker password (optional)."},
+        {"key": "password", "label": "Password", "type": "password", "default": "", "help": "Broker password (optional)."},
         {"key": "client_id", "label": "Client ID", "type": "str", "default": "", "help": "Optional MQTT client id."},
         {"key": "qos", "label": "QoS", "type": "int", "min": 0, "max": 2, "default": 0, "help": "MQTT quality of service."},
         {"key": "max_payload_bytes", "label": "Max payload", "type": "int", "min": 256, "max": 1048576, "default": 65536, "unit": "bytes",

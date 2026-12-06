@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import configparser
 import json
+import re
 from pathlib import Path
 from unittest.mock import patch
 
@@ -1176,3 +1177,51 @@ class TestPluginsApiDefaultSection:
         assert dict(section_own_items(raw, "Channels_List")) == {
             "seattle": "Seattle chat", "tacoma": "Tacoma chat",
         }
+
+
+class TestSecretFieldsAreMasked:
+    """Secrets must be password fields, so an inherited [DEFAULT] value never reaches the browser."""
+
+    SECRET_KEY = re.compile(r"(token|secret|password|passwd|api_?key|webhook)", re.IGNORECASE)
+    NOT_SECRETS = {"use_auth_token", "token_audience", "auth_token_method"}
+
+    def test_secret_looking_fields_are_password_type(self):
+        view = build_plugin_settings_view(configparser.ConfigParser())
+        offenders = [
+            f"{entry['section']}.{field['key']} ({field.get('type')})"
+            for entry in view
+            for field in entry["fields"]
+            if self.SECRET_KEY.search(field["key"])
+            and field["key"] not in self.NOT_SECRETS
+            and field.get("type") != "password"
+        ]
+        assert offenders == []
+
+    def test_default_telegram_token_is_masked(self):
+        cfg = configparser.ConfigParser(defaults={"api_token": "123:SECRET"})
+        cfg.add_section("TelegramBridge")
+        view = build_plugin_settings_view(cfg)
+        assert "123:SECRET" not in json.dumps(view)
+
+
+class TestRepeatingBlockInheritedEnable:
+    def _block(self, cfg):
+        view = build_plugin_settings_view(cfg)
+        pc = next(e for e in view if e["section"] == "PacketCapture")
+        rb = next(r for r in pc["repeating_blocks"] if r["id"] == "mqtt")
+        return rb["blocks"][0]
+
+    def test_disabled_flag_inherited_from_default(self):
+        cfg = configparser.ConfigParser(defaults={"mqtt1_enabled": "false"})
+        cfg.read_string("[PacketCapture]\nmqtt1_server = broker.example\n")
+        assert self._block(cfg)["enabled"] is False
+
+    def test_section_flag_wins_over_default(self):
+        cfg = configparser.ConfigParser(defaults={"mqtt1_enabled": "false"})
+        cfg.read_string("[PacketCapture]\nmqtt1_server = broker.example\nmqtt1_enabled = true\n")
+        assert self._block(cfg)["enabled"] is True
+
+    def test_unset_flag_defaults_enabled(self):
+        cfg = configparser.ConfigParser()
+        cfg.read_string("[PacketCapture]\nmqtt1_server = broker.example\n")
+        assert self._block(cfg)["enabled"] is True

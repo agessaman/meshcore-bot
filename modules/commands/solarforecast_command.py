@@ -79,7 +79,7 @@ class SolarforecastCommand(BaseCommand):
 
     # Web-viewer settings schema (see modules/settings_schema.py).
     settings_schema = [
-        {"key": "forecast_solar_api_key", "label": "Forecast.Solar API key", "type": "str",
+        {"key": "forecast_solar_api_key", "label": "Forecast.Solar API key", "type": "password",
          "section": "External_Data", "default": "",
          "help": "Optional API key for forecast.solar. Free tier (2-day) works without one; "
                  "a paid key unlocks 3-6 day forecasts."},

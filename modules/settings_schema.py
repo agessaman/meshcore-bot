@@ -669,7 +669,15 @@ def _read_repeating_blocks(
         ]
         for idx in sorted(groups):
             sub = groups[idx]
-            enabled = str(sub.get(enabled_field, "true")).strip().lower() in _TRUE
+            # The enable flag can come from [DEFAULT] even when the block's other
+            # keys live in the section; read it the way the runtime does, or a
+            # save would rewrite a disabled block as enabled.
+            raw_enabled = sub.get(enabled_field)
+            if raw_enabled is None:
+                raw_enabled = config.defaults().get(
+                    config.optionxform(f"{bid}{idx}_{enabled_field}"), "true"
+                )
+            enabled = str(raw_enabled).strip().lower() in _TRUE
             values = {k: v for k, v in sub.items() if k != enabled_field}
             block: dict = {"index": idx, "enabled": enabled, "values": values}
             owned = [
