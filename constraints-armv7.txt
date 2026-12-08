@@ -63,4 +63,4 @@
 # trixie = cp313), so this skew can differ across OS versions.
 
 brotli <= 1.1.0
-ephem <= 4.2
+ephem <= 4.2.1
