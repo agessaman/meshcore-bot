@@ -62,5 +62,5 @@
 # Note that piwheels builds track the Debian release's Python (bookworm = cp311,
 # trixie = cp313), so this skew can differ across OS versions.
 
-brotli <= 1.1.0
+brotli <= 1.2.1
 ephem <= 4.2.1
