@@ -866,6 +866,22 @@ mt
 
 **Response:** List of all unique routing paths discovered during the 6-second listening period.
 
+---
+
+### `ptest` or `pt`
+
+Propagation test: ask a [CoreScope](https://analyzer.comchan.net) instance which routes carried your message to *any* observer. `multitest` reports the routes that reached the bot; this reports the routes that reached the whole observer network, most of which never pass the bot.
+
+**Usage:**
+```
+ptest
+pt
+```
+
+**Response:** After a 30-second wait for observers to report the packet, one message with how many observers heard it, over how many distinct routes, the longest route in hops, and a link to the packet on CoreScope's map, e.g. `25 observers heard it over 40 routes, up to 12 hops: https://analyzer.example.net/#/map?packet=7ba8bf1119ca1fe1&paths=all`. A packet observers only heard direct, a packet no observer has reported, and a lookup that failed each get their own reply.
+
+**Configuration:** `[Ptest_Command]` `enabled` and `url` (the CoreScope instance). The bot only looks up the packet it matched to your message; if it could not match one, it says so instead of guessing. The link is shortened only when `[External_Data] short_url_website` is set.
+
 ## Command Syntax
 
 ### Prefix

@@ -6,6 +6,10 @@ semantic versioning.
 
 ## [Unreleased]
 
+### Added
+
+- `ptest` (or `pt`) propagation test command: asks a CoreScope instance which routes carried the triggering message to any observer, not just the bot. It waits 30 seconds for observers to report the packet, then sends one reply with the observer count, the number of distinct routes, the longest route and a map link. It looks up only the packet hash already correlated with the message, tells "no observer reported it", "heard only direct" and "CoreScope didn't answer" apart, waits for the rate limiters before replying instead of being dropped, and leaves out any route whose hops are not plausible hex prefixes. Configured with `[Ptest_Command] enabled` and `url`; the link is shortened only when `[External_Data] short_url_website` is set.
+
 ## [1.3.0] - 2026-12-06
 
 ### Added

@@ -1638,6 +1638,18 @@ condense_paths = true
 require_path_bytes_greater_or_equal_to = 0
 # Optional response when rejected by path-byte requirement; leave empty for silent reject
 require_path_bytes_failure_response =
+[Ptest_Command]
+# Propagation test ("ptest" or "pt"): asks a CoreScope instance which routes carried
+# your message to ANY observer, not just this bot (that is what multitest reports). The bot waits 30 seconds for observers to
+# report the packet, then replies once: how many observers heard it, over how many
+# distinct routes, and a link to the packet on CoreScope's map.
+# It sends CoreScope the hash of the packet that carried the request, and only when the
+# bot could match the request to a packet it heard.
+# The link is shortened only when [External_Data] short_url_website is set; otherwise
+# it goes out in full rather than through the public default shortener.
+enabled = false
+# Base URL of the CoreScope instance, e.g. https://analyzer.example.net
+url =
 [Greeter_Command]
 # Enable greeter to greet users on first channel message (true/false)
 enabled = false
