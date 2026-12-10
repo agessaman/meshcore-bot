@@ -218,10 +218,29 @@ class TestFormatPreviews:
         out = _by_id(_preview(MultitestCommand, "response_format", ""))
         assert out["direct"].startswith("Paths(3):\n")
 
-    def test_multitest_unknown_placeholder_renders_as_nothing(self):
+    def test_multitest_plain_template_previews_with_str_format(self):
+        """No piped syntax, so str.format renders it as the command always has."""
+        result = _render_preview(
+            _field(MultitestCommand, "response_format")["template"], "{path_count:03d} {{x}} {packet_hash}"
+        )
+        assert _by_id(result["scenarios"])["direct"] == "003 {x} 3F2A9C1B7E4D0A65"
+        assert "str.format" in result["note"]
+
+    def test_multitest_plain_unknown_placeholder_sends_the_default(self):
+        out = _preview(MultitestCommand, "response_format", "{path_count} via {nope}")
+        row = _by_id(out)
+        assert row["direct"].startswith("Paths(3):\n")
+        assert "{nope}" in out[0]["error"]
+
+    def test_multitest_piped_unknown_placeholder_renders_as_nothing(self):
         """Piped syntax, so a typo drops that clause instead of the whole template."""
-        out = _by_id(_preview(MultitestCommand, "response_format", "{path_count} via {nope}"))
-        assert out["direct"] == "3 via "
+        out = _by_id(_preview(MultitestCommand, "response_format", "{path_count|prefix_if_nonempty:n=} via {nope}"))
+        assert out["direct"] == "n=3 via "
+
+    def test_multitest_huge_format_width_is_not_rendered(self):
+        (row,) = _preview(MultitestCommand, "response_format", "{paths:100000000}")
+        assert row["output"] == ""
+        assert "over 500" in row["error"]
 
     def test_multitest_decodes_like_the_command(self):
         out = _by_id(_preview(MultitestCommand, "response_format", '"{path_count}\\n{listening_duration}s"'))

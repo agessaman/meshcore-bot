@@ -446,6 +446,52 @@ def _parse_condense_paths_mode(raw: object) -> CondensePathsMode:
     return "flat"
 
 
+TemplateEngine = Literal["piped", "format"]
+
+# response_format was plain str.format until it learned the piped syntax, and
+# stored templates must keep rendering exactly as they did. So the piped engine
+# is opt-in by syntax: a template takes it only when it uses something str.format
+# cannot, a ``|filter`` chain or a ``{"quoted literal"}``, and nothing that only
+# str.format understands. Everything else renders the old way.
+_PIPED_SYNTAX_RE = re.compile(r'\{\s*(?:"|[A-Za-z_]\w*\s*\|)')
+# What only str.format (and its unicode_escape decoding) reads: {{ and }} for a
+# literal brace, a format spec or conversion ({path_count:03d}, {paths!r}),
+# field access ({sender[0]}, {sender.x}), and \uXXXX-style escapes.
+_LEGACY_SYNTAX_RE = re.compile(r'\{\{|\}\}|\{\s*[A-Za-z_]\w*\s*[:!\[.]|\\[uUxN]')
+
+
+def _template_engine(template: str) -> TemplateEngine:
+    """Which engine renders a raw (undecoded) ``response_format``.
+
+    ``piped`` only for a template that uses piped syntax and no legacy syntax;
+    a template mixing the two stays on ``str.format``, which is what rendered it
+    before and which sends the default reply when it cannot.
+    """
+    if _PIPED_SYNTAX_RE.search(template) and not _LEGACY_SYNTAX_RE.search(template):
+        return "piped"
+    return "format"
+
+
+def _mixes_template_syntax(template: str) -> bool:
+    """True when a template uses both piped and legacy-only syntax."""
+    return bool(_PIPED_SYNTAX_RE.search(template) and _LEGACY_SYNTAX_RE.search(template))
+
+
+def _decode_legacy_escapes(text: str) -> str:
+    """Decode escapes the way the ``str.format`` response_format always has.
+
+    That route reads ``\\n``, ``\\t``, ``\\uXXXX`` and the rest of Python's
+    escapes. It used to encode to latin-1 strictly, which raised on any other
+    character, so one emoji left every ``\\n`` in the template literal;
+    ``backslashreplace`` turns such a character into an escape that the decode
+    step turns straight back, and leaves latin-1 text exactly as before.
+    """
+    try:
+        return text.encode("latin-1", "backslashreplace").decode("unicode_escape")
+    except UnicodeDecodeError:
+        return text
+
+
 @dataclass
 class MultitestSession:
     """Represents an active multitest listening session"""
@@ -490,6 +536,10 @@ class MultitestCommand(BaseCommand):
              notes=[
                  "The message placeholders describe the triggering message, the one "
                  "whose packet the bot listened for.",
+                 "Filters and quoted literals switch the template to the piped engine. "
+                 "Without them it renders with str.format, as it always has: {{ }} and "
+                 "format specs such as {path_count:03d} work, and an unknown placeholder "
+                 "sends the default reply. The two can't be mixed.",
                  "\\n starts a new line.",
              ],
              blank_default=DEFAULT_FORMAT,
@@ -530,14 +580,24 @@ class MultitestCommand(BaseCommand):
     def _load_config(self):
         """Load configuration for multitest command"""
         response_format = self.get_config_value('Multitest_Command', 'response_format', fallback='')
+        # Which engine renders the template; see _template_engine.
+        self.response_engine: TemplateEngine = "piped"
         if response_format and response_format.strip():
             # Strip quotes if present (config parser may add them)
             response_format = self._strip_quotes_from_config(response_format).strip()
-            # Decode escape sequences (e.g. \n -> newline) the way every other
-            # response template does. The old encode('latin-1') route also read
-            # \uXXXX, but it raised on any non-latin-1 character, so one emoji in
-            # the template left every \n in it literal.
-            self.response_format = decode_escape_sequences(response_format)
+            self.response_engine = _template_engine(response_format)
+            if _mixes_template_syntax(response_format):
+                self.logger.warning(
+                    "[Multitest_Command] response_format mixes |filters or quoted literals "
+                    "with str.format-only syntax ({{ }}, a format spec such as {path_count:03d}, "
+                    "or a \\u escape); rendering it with str.format as before, which cannot "
+                    "read the filters"
+                )
+            if self.response_engine == "piped":
+                # Decoded like every other piped response template.
+                self.response_format = decode_escape_sequences(response_format)
+            else:
+                self.response_format = _decode_legacy_escapes(response_format)
         else:
             self.response_format = None  # Use default format
 
@@ -863,19 +923,24 @@ class MultitestCommand(BaseCommand):
         paths_text: str,
         path_count: int,
         listening_duration: int,
+        engine: TemplateEngine = "piped",
     ) -> str:
-        """Render the result template, off the event loop.
+        """Render the result template.
 
-        Takes the same placeholders and ``|filter`` chains as the test reply and
-        the path reply prefix: every standard message field (``{packet_hash}``,
+        Both engines take every standard message field (``{packet_hash}``,
         ``{path}``, ``{hops}``, ``{snr}``, ...) describing the *triggering*
         message, plus this command's ``{path_count}``, ``{paths}`` and
-        ``{listening_duration}``. An unknown placeholder renders as nothing, the
-        way it does in the other piped templates.
+        ``{listening_duration}``.
 
-        Async because a ``shorten`` filter makes a blocking HTTP call, which
-        rendered inline would stall radio RX and every other handler for its
-        whole timeout.
+        ``format`` is ``str.format``, as response_format always was: ``{{ }}``
+        and format specs work, and a template it cannot render (an unknown
+        placeholder, a bad spec) sends the default reply instead.
+
+        ``piped`` is the engine of the test reply and the path reply prefix, with
+        its ``|filter`` chains; an unknown placeholder renders as nothing there.
+        It runs off the event loop, because a ``shorten`` filter makes a blocking
+        HTTP call that rendered inline would stall radio RX and every other
+        handler for its whole timeout.
         """
         default = f"Paths({path_count}):\n{paths_text}"
         try:
@@ -886,6 +951,8 @@ class MultitestCommand(BaseCommand):
                 'paths': paths_text,
                 'listening_duration': listening_duration,
             })
+            if engine == "format":
+                return template.format(**fields)
             return await format_piped_template_async(
                 template,
                 {k: str(v) for k, v in fields.items()},
@@ -894,7 +961,7 @@ class MultitestCommand(BaseCommand):
                 config=self.bot.config,
                 prefix_hex_chars=getattr(self.bot, 'prefix_hex_chars', 2),
             )
-        except (KeyError, ValueError) as e:
+        except (KeyError, ValueError, IndexError, AttributeError) as e:
             # Fall back to the plain path list rather than dropping the reply.
             self.logger.debug(f"Error formatting multitest response: {e}, using default format")
             return default
@@ -1033,14 +1100,19 @@ class MultitestCommand(BaseCommand):
                 paths_text = "\n".join(sorted_paths)
             path_count = len(sorted_paths)
 
-            # Configured template or the built-in default; both take the same
-            # placeholders and filters, and both render the same way.
+            # Configured template or the built-in default. The default is piped,
+            # and renders the same text str.format did.
+            if self.response_format:
+                template, engine = self.response_format, self.response_engine
+            else:
+                template, engine = self.DEFAULT_FORMAT, "piped"
             response = await self._render_reply(
                 message,
-                self.response_format or self.DEFAULT_FORMAT,
+                template,
                 paths_text=paths_text,
                 path_count=path_count,
                 listening_duration=int(session.listening_duration),
+                engine=engine,
             )
         else:
             # Provide more helpful error message with diagnostic info

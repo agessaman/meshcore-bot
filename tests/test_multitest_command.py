@@ -6,8 +6,10 @@ from unittest.mock import MagicMock, Mock
 from modules.commands.multitest_command import (
     MultitestCommand,
     _condense_path_lines,
+    _decode_legacy_escapes,
     _parse_condense_paths_mode,
     _path_to_tokens,
+    _template_engine,
 )
 from tests.conftest import mock_message
 
@@ -486,8 +488,36 @@ class TestParseCondensePathsMode:
         assert _parse_condense_paths_mode("flat") == "flat"
 
 
+class TestTemplateEngine:
+    """Piped only on piped syntax, and never beside syntax only str.format reads."""
+
+    def test_plain_placeholders_stay_on_str_format(self):
+        assert _template_engine("@[{sender}] found {path_count} unique path(s):\\n{paths}") == "format"
+        assert _template_engine("{packet_hash}") == "format"
+
+    def test_filter_or_quoted_literal_selects_piped(self):
+        assert _template_engine("{paths|pathbytes_min:2}") == "piped"
+        assert _template_engine('{packet_hash|if_notempty:"#{packet_hash}"}') == "piped"
+        assert _template_engine('{"Paths: {path_count}"}') == "piped"
+        assert _template_engine("{ packet_hash | shorten }") == "piped"
+
+    def test_legacy_syntax_keeps_str_format_even_with_a_filter(self):
+        assert _template_engine("{{x}} {paths|shorten}") == "format"
+        assert _template_engine("{path_count:03d} {paths|shorten}") == "format"
+        assert _template_engine("{paths!r} {paths|shorten}") == "format"
+        assert _template_engine("{sender[0]} {paths|shorten}") == "format"
+        assert _template_engine("\\u00e9 {paths|shorten}") == "format"
+
+    def test_legacy_escape_decoding(self):
+        assert _decode_legacy_escapes("a\\nb\\u00e9") == "a\nbé"
+        # A non-latin-1 character no longer stops the decoding.
+        assert _decode_legacy_escapes("🛰\\n{paths}") == "🛰\n{paths}"
+        # A dangling backslash is left as written, as before.
+        assert _decode_legacy_escapes("end\\") == "end\\"
+
+
 class TestRenderReply:
-    """The reply template: same piped placeholders and filters as the test reply."""
+    """The reply template: str.format as before, piped when it asks for filters."""
 
     def _cmd(self, response_format=None):
         bot = _make_bot()
@@ -510,60 +540,86 @@ class TestRenderReply:
             },
         )
 
-    async def _render(self, cmd, template):
+    async def _render(self, cmd, message=None, paths_text="a1b2,c3d4\na1b2,e5f6", path_count=2):
+        """Render the configured template the way execute() does."""
+        if cmd.response_format:
+            template, engine = cmd.response_format, cmd.response_engine
+        else:
+            template, engine = cmd.DEFAULT_FORMAT, "piped"
         return await cmd._render_reply(
-            self._message(),
+            message or self._message(),
             template,
-            paths_text="a1b2,c3d4\na1b2,e5f6",
-            path_count=2,
+            paths_text=paths_text,
+            path_count=path_count,
             listening_duration=6,
+            engine=engine,
         )
 
     async def test_blank_config_renders_the_default_format(self):
         cmd = self._cmd()
         assert cmd.response_format is None
-        out = await self._render(cmd, cmd.DEFAULT_FORMAT)
-        assert out == "Paths(2):\na1b2,c3d4\na1b2,e5f6"
+        assert await self._render(cmd) == "Paths(2):\na1b2,c3d4\na1b2,e5f6"
 
-    async def test_own_fields_and_sender(self):
-        cmd = self._cmd()
-        out = await self._render(cmd, "@[{sender}] {path_count} in {listening_duration}s:\n{paths}")
-        assert out == "@[Alice] 2 in 6s:\na1b2,c3d4\na1b2,e5f6"
+    # --- str.format, as response_format always rendered -----------------------
 
-    async def test_message_placeholders_describe_the_triggering_message(self):
-        cmd = self._cmd()
-        out = await self._render(cmd, "{hops_label} | {path} | {snr} | {packet_hash}")
-        assert out == "2 hops | a1b2,c3d4 (2 hops) | 9.5 | 3F2A9C1B7E4D0A65"
+    async def test_existing_template_renders_as_before(self):
+        cmd = self._cmd("@[{sender}] found {path_count} unique path(s):\\n{paths}")
+        assert cmd.response_engine == "format"
+        assert await self._render(cmd) == "@[Alice] found 2 unique path(s):\na1b2,c3d4\na1b2,e5f6"
+
+    async def test_format_spec_still_applies(self):
+        cmd = self._cmd("{path_count:03d} in {listening_duration}s")
+        assert await self._render(cmd) == "002 in 6s"
+
+    async def test_doubled_braces_are_still_literal(self):
+        cmd = self._cmd("{{{path_count}}}")
+        assert await self._render(cmd) == "{2}"
+
+    async def test_unknown_placeholder_still_sends_the_default(self):
+        cmd = self._cmd("{path_count} via {nope}")
+        assert await self._render(cmd) == "Paths(2):\na1b2,c3d4\na1b2,e5f6"
+
+    async def test_unicode_escape_still_decoded(self):
+        cmd = self._cmd("caf\\u00e9 {path_count}")
+        assert await self._render(cmd) == "café 2"
+
+    async def test_escapes_decoded_beside_a_non_latin1_character(self):
+        """The old strict latin-1 route raised here and left \\n literal."""
+        cmd = self._cmd("🛰\\n{paths}")
+        assert cmd.response_format == "🛰\n{paths}"
+
+    async def test_message_placeholders_without_filters(self):
+        cmd = self._cmd("{hops_label} | {path} | {snr} | {packet_hash}")
+        assert cmd.response_engine == "format"
+        assert await self._render(cmd) == "2 hops | a1b2,c3d4 (2 hops) | 9.5 | 3F2A9C1B7E4D0A65"
+
+    # --- piped, opted into by its syntax --------------------------------------
 
     async def test_filters_gate_a_clause(self):
-        cmd = self._cmd()
-        out = await self._render(
-            cmd, "{path_count}{packet_hash|if_notempty:\"#{packet_hash}\"|prefix_if_nonempty: }"
-        )
-        assert out == "2 #3F2A9C1B7E4D0A65"
+        cmd = self._cmd('{path_count}{packet_hash|if_notempty:"#{packet_hash}"|prefix_if_nonempty: }')
+        assert cmd.response_engine == "piped"
+        assert await self._render(cmd) == "2 #3F2A9C1B7E4D0A65"
 
     async def test_pathbytes_min_clears_on_a_one_byte_path(self):
-        cmd = self._cmd()
+        cmd = self._cmd("{path_count}{paths|pathbytes_min:2|prefix_if_nonempty: }")
         message = mock_message(
             content="mt", sender_id="Alice", hops=2,
             routing_info={"path_length": 2, "path_nodes": ["a1", "c3"], "bytes_per_hop": 1},
         )
-        out = await cmd._render_reply(
-            message, "{path_count}{paths|pathbytes_min:2|prefix_if_nonempty: }",
-            paths_text="a1,c3", path_count=1, listening_duration=6,
-        )
-        assert out == "1"
+        assert await self._render(cmd, message, paths_text="a1,c3", path_count=1) == "1"
 
-    async def test_unknown_placeholder_renders_as_nothing(self):
-        cmd = self._cmd()
-        out = await self._render(cmd, "{path_count} via {nope}")
-        assert out == "2 via "
+    async def test_unknown_placeholder_in_a_piped_template_renders_as_nothing(self):
+        cmd = self._cmd("{path_count|prefix_if_nonempty:n=} via {nope}")
+        assert await self._render(cmd) == "n=2 via "
 
-    async def test_escape_sequences_decoded_from_config(self):
-        cmd = self._cmd('"@[{sender}]\\n{paths}"')
-        assert cmd.response_format == "@[{sender}]\n{paths}"
+    async def test_piped_escape_sequences_decoded_from_config(self):
+        cmd = self._cmd('"@[{sender}]\\n{paths|prefix_if_nonempty:>}"')
+        assert cmd.response_engine == "piped"
+        assert cmd.response_format == "@[{sender}]\n{paths|prefix_if_nonempty:>}"
 
-    async def test_escapes_decoded_beside_a_non_latin1_character(self):
-        """The old unicode_escape route raised here and left \\n literal."""
-        cmd = self._cmd("🛰\\n{paths}")
-        assert cmd.response_format == "🛰\n{paths}"
+    async def test_mixed_syntax_stays_on_str_format_and_warns(self):
+        cmd = self._cmd("{path_count:03d} {paths|shorten}")
+        assert cmd.response_engine == "format"
+        cmd.logger.warning.assert_called_once()
+        # str.format cannot read the filter, so the default goes out, as it did.
+        assert await self._render(cmd) == "Paths(2):\na1b2,c3d4\na1b2,e5f6"

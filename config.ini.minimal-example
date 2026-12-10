@@ -418,9 +418,10 @@ enabled = true
 # {path_count}: Number of unique paths found
 # {paths}: Newline-separated list of paths
 # {listening_duration}: Listening window duration in seconds
-# Also takes the triggering message's placeholders and the pipe filters the test
-# command's response_format documents: {sender}, {path}, {hops}, {hops_label},
-# {connection_info}, {timestamp}, {snr}, {rssi}, {packet_hash}
+# Also takes the triggering message's placeholders: {sender}, {path}, {hops},
+# {hops_label}, {connection_info}, {timestamp}, {snr}, {rssi}, {packet_hash}.
+# A |filter (as the test command's response_format documents them) switches the
+# template from str.format to the piped engine; see config.ini.example.
 # Leave empty to use default format
 # Example: "Found {path_count} unique path(s) for @[{sender}]:\n{paths}"
 response_format = Found {path_count} unique path(s) for @[{sender}]:\n{paths}

@@ -17,7 +17,10 @@ reference that offered filters to a ``str.format`` field would be wrong:
   weather formats fall back to their default), so each such field names a
   renderer in :data:`PREVIEW_RENDERERS` that reproduces its plugin's handling.
   A piped field names one too when its sample values come from the plugin's
-  other settings, as multitest's paths follow the saved path layout.
+  other settings, as multitest's paths follow the saved path layout, or when
+  the plugin picks its engine per template: multitest's reply is piped only when
+  it uses piped syntax, and renders any other template with ``str.format`` as it
+  always has.
 
 The catalog here is data for the UI. The fields themselves come from the
 commands that render them; ``tests/test_template_reference.py`` keeps the
@@ -291,7 +294,9 @@ def render_preview(
             return _preview_piped(spec, template, config)
         raise ValueError("this template field has no preview")
     # Only str.format evaluates a `{field:spec}`; a piped template reads the
-    # whole `field:spec` as a name it does not have and renders nothing.
+    # whole `field:spec` as a name it does not have and renders nothing. A piped
+    # field whose plugin can fall back to str.format (multitest) checks this in
+    # its own renderer, once it knows which engine applies.
     if spec.get("syntax") != "piped" and _oversized_format_spec(template):
         return _preview([_row("template", "Template", "",
                               f"A format width or precision over {_MAX_FORMAT_WIDTH} isn't previewed.")])
@@ -337,38 +342,87 @@ def _preview_piped(
     if spec.get("escapes", True):
         text = decode_escape_sequences(text)
 
+    results = []
+    for scenario, fields in _scenario_fields(spec, samples):
+        output = format_piped_template(
+            text, {k: str(v) for k, v in fields.items()}, message=_scenario_message(scenario)
+        )
+        results.append(_row(scenario["id"], scenario["label"], output))
+    return _preview(results, note)
+
+
+def _scenario_fields(
+    spec: dict[str, Any], samples: Optional[dict[str, Any]] = None
+) -> list[tuple[dict[str, Any], dict[str, Any]]]:
+    """Each sample scenario with the field values a template is rendered with.
+
+    ``samples`` (from a field's own renderer) win over the field's ``samples``,
+    which win over the catalog's. Values keep their type, so a ``str.format``
+    spec such as ``{path_count:03d}`` sees an int where the command passes one.
+    """
     overrides = {**(spec.get("samples") or {}), **(samples or {})}
     names = [p["name"] for p in spec.get("placeholders", [])]
-    results = []
+    out = []
     for scenario in SCENARIOS:
         sid = scenario["id"]
-        fields = {}
+        fields: dict[str, Any] = {}
         for name in names:
             override = overrides.get(name)
             if override is not None and (not isinstance(override, dict) or sid in override):
-                fields[name] = _sample(override, sid)
+                fields[name] = override[sid] if isinstance(override, dict) else override
             elif name in ALL_PLACEHOLDERS:
                 fields[name] = _sample(ALL_PLACEHOLDERS[name][1], sid)
-        output = format_piped_template(text, fields, message=_scenario_message(scenario))
-        results.append(_row(sid, scenario["label"], output))
-    return _preview(results, note)
+        out.append((scenario, fields))
+    return out
 
 
 _MULTITEST_PATHS = ["a1,c3,e5", "a1,b7,e5", "a1,c3,f2"]
 
 
 def _preview_multitest(spec: dict[str, Any], template: str, config: Optional[configparser.ConfigParser]) -> Preview:
-    """As MultitestCommand's reply: the saved path layout, then the piped template.
+    """As MultitestCommand's reply: the saved path layout, then whichever engine
+    the command would pick for this template.
 
-    Only ``{paths}`` and ``{path_count}`` need supplying here; every other field
-    is a message placeholder the scenarios already describe.
+    A template with piped syntax (and none that only str.format reads) previews
+    as a piped template; any other renders with ``str.format``, the way multitest
+    always has, sending its default reply when the template fails. Only
+    ``{paths}``, ``{path_count}`` and ``{listening_duration}`` need supplying
+    here; every other field is a message placeholder the scenarios describe.
     """
-    from .commands.multitest_command import _condense_path_lines, _parse_condense_paths_mode
+    from .commands.multitest_command import (
+        _condense_path_lines,
+        _decode_legacy_escapes,
+        _parse_condense_paths_mode,
+        _template_engine,
+    )
 
     mode = _parse_condense_paths_mode(_config_get(config, "Multitest_Command", "condense_paths") or "true")
     paths = sorted(_MULTITEST_PATHS)
     paths_text = _condense_path_lines(paths, mode) if mode != "off" else "\n".join(paths)
-    return _preview_piped(spec, template, config, {"paths": paths_text, "path_count": len(paths)})
+    samples = {"paths": paths_text, "path_count": len(paths), "listening_duration": 6}
+
+    text = _strip_quotes(template.strip()).strip()
+    if not text or _template_engine(text) == "piped":
+        return _preview_piped(spec, template, config, samples)
+
+    if _oversized_format_spec(text):
+        return _preview([_row("template", "Template", "",
+                              f"A format width or precision over {_MAX_FORMAT_WIDTH} isn't previewed.")])
+    text = _decode_legacy_escapes(text)
+    default = f"Paths({len(paths)}):\n{paths_text}"
+    note = ("No |filter or quoted literal, so multitest renders this with str.format, as it always has: "
+            "{{ }} and format specs work, and filters don't.")
+    results = []
+    for scenario, fields in _scenario_fields(spec, samples):
+        sid, label = scenario["id"], scenario["label"]
+        try:
+            results.append(_row(sid, label, text.format(**fields)))
+        except (KeyError, ValueError, IndexError, AttributeError) as exc:
+            results.append(_row(sid, label, default,
+                                f"{_describe_format_error(exc)}. Multitest sends its default format instead."))
+        except Exception as exc:  # noqa: BLE001 - shows what reaches the command's caller
+            results.append(_row(sid, label, "", f"{_describe_format_error(exc)}. The multitest reply fails."))
+    return _preview(results, note)
 
 
 # --- str.format fields ------------------------------------------------------

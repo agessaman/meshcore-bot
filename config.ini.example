@@ -1631,11 +1631,14 @@ enabled = false
 # prefix_if_nonempty, if_nonempty/if_notempty, shorten/shorten_url) and the quoting rules.
 # Leave empty to use default format: Paths({path_count}):\n{paths}
 # Example: "Found {path_count} unique path(s) for @[{sender}]:\n{paths}"
+# A template without a |filter or a {"quoted literal"} renders with str.format, as
+# this field always has: {{ }} is a literal brace, format specs such as
+# {path_count:03d} work, and an unknown placeholder sends the default reply instead.
+# Using a filter or a quoted literal switches it to the piped engine, where an
+# unknown placeholder renders as nothing; don't mix it with {{ }}, format specs or
+# \uXXXX, which keep the template on str.format (and the filters unread).
 # Example with a packet link that disappears when RF correlation failed:
 # response_format = @[{sender}] {path_count} path(s):\n{paths}{packet_hash|if_notempty:"\nhttps://scope.example.net/#/packets/{packet_hash}"|shorten}
-# NOTE: this field is no longer plain str.format, so {{ }} for a literal brace and
-# format specs such as {path_count:03d} are not interpreted; an unknown placeholder
-# renders as nothing instead of making the whole reply fall back to the default.
 response_format = @[{sender}] found {path_count} unique path(s):\n{paths}
 # condense_paths: false = one full path per line; true = flat condensed tree (default); nested = indented ├/└ under ┐ sub-blocks (uses ASCII spaces, not U+2502, to save bytes vs old │).
 condense_paths = true
