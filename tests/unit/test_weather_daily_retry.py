@@ -103,6 +103,9 @@ def test_retry_jobs_use_absolute_backoff_offsets(mock_logger):
     third_job = scheduler.add_job.call_args.kwargs
     assert third_job["args"] == [cycle_id, started_at, 3]
     assert third_job["trigger"].run_date == started_at + timedelta(minutes=30)
+    asyncio.run(service._send_daily_forecast_async(cycle_id, started_at, 3))
+    assert scheduler.add_job.call_count == 3
+    assert service._forecast_cycle.phase is ForecastPhase.FETCH_FAILED
 
 
 def test_successful_retry_sends_once_and_stale_attempt_is_ignored(mock_logger):
@@ -114,6 +117,9 @@ def test_successful_retry_sends_once_and_stale_attempt_is_ignored(mock_logger):
         return_value=ForecastFetchResult("Seattle: Clear")
     )
 
+    # A retry callback must match an actual scheduled attempt.
+    assert not asyncio.run(service._send_daily_forecast_async(cycle_id, started_at, 1))
+    service._schedule_forecast_retry(cycle_id, started_at, 0)
     first_result = asyncio.run(
         service._send_daily_forecast_async(cycle_id, started_at, 1)
     )
