@@ -177,7 +177,8 @@ class MeshCoreBot(ServiceSupervisorMixin, RadioLinkMixin, RadioOfflineBreaker, D
         self._radio_zombie_detected = False
         self._radio_fail_count = 0
         self._tcp_probe_fail_count = 0
-        self._radio_offline = False
+        self._radio_offline_lock = threading.Lock()
+        self._radio_offline_publish_lock = threading.RLock()
         self._send_consecutive_failures = 0
         self._last_radio_probe: float | None = None
         self._last_health_update = 0.0
