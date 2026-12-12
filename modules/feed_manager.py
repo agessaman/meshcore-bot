@@ -7,11 +7,13 @@ Handles polling feeds and sending updates to channels
 import asyncio
 import contextlib  # noqa: F401  importable from this module on dev
 import hashlib
+import heapq
 import json
 import os
 import sqlite3
 import time
 from datetime import datetime, timezone
+from itertools import islice
 from pathlib import Path
 from typing import Any, Optional
 from urllib.parse import urlparse
@@ -773,16 +775,19 @@ class FeedManager:
         except Exception as e:
             self.logger.error(f"Error updating feed last item ID: {e}")
 
+    @staticmethod
+    def _insert_feed_activity(conn: sqlite3.Connection, feed_id: int, item_id: str, item_title: str) -> None:
+        conn.execute(
+            """INSERT INTO feed_activity (feed_id, item_id, item_title, message_sent)
+               VALUES (?, ?, ?, 1)""",
+            (feed_id, item_id, item_title[:200]),
+        )
+
     def _record_feed_activity(self, feed_id: int, item_id: str, item_title: str):
-        """Record that a feed item was processed"""
+        """Record activity outside the queue delivery transaction."""
         try:
-            with self.bot.db_manager.connection() as conn:
-                cursor = conn.cursor()
-                cursor.execute('''
-                    INSERT INTO feed_activity (feed_id, item_id, item_title, message_sent)
-                    VALUES (?, ?, ?, 1)
-                ''', (feed_id, item_id, item_title[:200]))  # Limit title length
-                conn.commit()
+            with self.bot.db_manager.connection() as conn, conn:
+                self._insert_feed_activity(conn, feed_id, item_id, item_title)
         except Exception as e:
             self.logger.error(f"Error recording feed activity: {e}")
 
@@ -799,6 +804,59 @@ class FeedManager:
         except Exception as e:
             self.logger.error(f"Error recording feed error: {e}")
 
+    def _complete_delivery(self, msg: sqlite3.Row) -> bool:
+        """Commit queued → accepted and its deduplication record together."""
+        with self.bot.db_manager.connection() as conn, conn:
+            updated = conn.execute(
+                """UPDATE feed_message_queue SET sent_at = CURRENT_TIMESTAMP
+                   WHERE id = ? AND feed_id = ? AND item_id IS ? AND sent_at IS NULL""",
+                (msg["id"], msg["feed_id"], msg["item_id"]),
+            )
+            if not updated.rowcount:
+                return False
+            # Legacy rows predating item IDs have no identity to deduplicate.
+            if msg["item_id"] is not None:
+                self._insert_feed_activity(conn, msg["feed_id"], msg["item_id"], msg["item_title"] or "")
+            return True
+
+    def _delivery_due(self, msg: sqlite3.Row, now: float) -> bool:
+        last = self._feed_last_send.get(msg["feed_id"])
+        interval = msg["message_send_interval_seconds"] or self.default_send_interval
+        return last is None or now - last >= interval
+
+    def _select_due_messages(self, now: float, limit: int = 100) -> list[sqlite3.Row]:
+        """Take one message per ready feed per round, in priority order."""
+        with self.bot.db_manager.connection() as conn:
+            conn.row_factory = sqlite3.Row
+            feeds = conn.execute("""
+                SELECT id AS feed_id, message_send_interval_seconds
+                FROM feed_subscriptions AS f
+                WHERE EXISTS (SELECT 1 FROM feed_message_queue AS q
+                              WHERE q.feed_id = f.id AND q.sent_at IS NULL)
+            """)
+            streams = []
+            for feed in feeds:
+                if not self._delivery_due(feed, now):
+                    continue
+                # The partial index supplies the order. Each cursor is lazy,
+                # so the merge reads only a head per feed plus one batch.
+                rows = conn.execute("""
+                    SELECT id, feed_id, channel_name, message, item_id, item_title,
+                           priority, queued_at, ? AS message_send_interval_seconds
+                    FROM feed_message_queue
+                    WHERE feed_id = ? AND sent_at IS NULL
+                    ORDER BY priority DESC, queued_at, id LIMIT ?
+                """, (feed["message_send_interval_seconds"], feed["feed_id"], limit))
+                streams.append(enumerate(rows))
+
+            def order(entry):
+                round_number, row = entry
+                priority = row["priority"]
+                return (round_number, priority is None, -(priority or 0), row["queued_at"] or "", row["id"])
+
+            merged = heapq.merge(*streams, key=order)
+            return [row for _, row in islice(merged, limit)]
+
     async def process_message_queue(self):
         """Process queued feed messages and send them at configured intervals"""
         if self._process_queue_lock is None:
@@ -811,71 +869,38 @@ class FeedManager:
     async def _process_message_queue_inner(self):
         """Body of process_message_queue (runs under _process_queue_lock)."""
         try:
-            # Get all unsent messages, ordered by priority and queue time
-            db_path = str(self.db_path)  # Ensure string, not Path object
-            with self.bot.db_manager.connection() as conn:
-                conn.row_factory = sqlite3.Row
-                cursor = conn.cursor()
-                cursor.execute('''
-                    SELECT q.id, q.feed_id, q.channel_name, q.message, q.item_id, q.item_title,
-                           f.message_send_interval_seconds
-                    FROM feed_message_queue q
-                    JOIN feed_subscriptions f ON q.feed_id = f.id
-                    WHERE q.sent_at IS NULL
-                    ORDER BY q.priority DESC, q.queued_at ASC
-                    LIMIT 100
-                ''')
-                messages = cursor.fetchall()
-
-            if not messages:
-                return
-
+            # Open and close SQLite on the worker before awaiting radio I/O.
+            messages = await asyncio.to_thread(self._select_due_messages, time.time())
             for msg in messages:
+                # An earlier send in this batch may have started a cooldown.
+                if not self._delivery_due(msg, time.time()):
+                    continue
                 feed_id = msg['feed_id']
                 channel_name = msg['channel_name']
                 message_text = msg['message']
-                queue_id = msg['id']
-                item_id = msg['item_id']
-                item_title = msg['item_title']
+                item_title = msg['item_title'] or ''
 
-                # Get send interval for this feed (default if not set)
-                send_interval = msg['message_send_interval_seconds'] or self.default_send_interval
-
-                # Skip messages whose feed interval hasn't elapsed yet; the next
-                # scheduler tick (2 s) will retry without blocking under the lock.
-                if feed_id in self._feed_last_send:
-                    elapsed = time.time() - self._feed_last_send[feed_id]
-                    if elapsed < send_interval:
-                        continue
-
-                # Send the message
                 try:
-                    success = await self.bot.command_manager.send_channel_message(channel_name, message_text)
-
-                    if success:
-                        # Mark as sent
-                        with self.bot.db_manager.connection() as conn:
-                            cursor = conn.cursor()
-                            cursor.execute('''
-                                UPDATE feed_message_queue
-                                SET sent_at = CURRENT_TIMESTAMP
-                                WHERE id = ?
-                            ''', (queue_id,))
-                            conn.commit()
-
-                        # Record activity
-                        self._record_feed_activity(feed_id, item_id, item_title)
-                        self.logger.debug(f"Sent queued feed message to {channel_name}: {item_title[:50]}")
-                        self._feed_last_send[feed_id] = time.time()
-                    else:
-                        self.logger.warning(f"Failed to send queued feed message to channel {channel_name}")
-                        self._record_feed_error(feed_id, 'channel', f"Failed to send to channel {channel_name}")
-                        # Don't mark as sent, will retry later
-
+                    accepted = await self.bot.command_manager.send_channel_message(channel_name, message_text)
                 except Exception as e:
                     self.logger.error(f"Error sending queued feed message: {e}")
                     self._record_feed_error(feed_id, 'other', str(e))
-                    # Don't mark as sent, will retry later
+                    continue
+
+                if not accepted:
+                    self.logger.warning(f"Failed to send queued feed message to channel {channel_name}")
+                    self._record_feed_error(feed_id, 'channel', f"Failed to send to channel {channel_name}")
+                    continue
+
+                # Acceptance starts pacing even when the database write fails.
+                self._feed_last_send[feed_id] = time.time()
+                try:
+                    if self._complete_delivery(msg):
+                        self.logger.debug(f"Sent queued feed message to {channel_name}: {item_title[:50]}")
+                except Exception as e:
+                    warning = f"Feed message {msg['id']} accepted but completion failed. Retry may duplicate it: {e}"
+                    self.logger.error(warning)
+                    self._record_feed_error(feed_id, 'other', warning)
 
         except Exception as e:
             db_path = getattr(self, 'db_path', 'unknown')

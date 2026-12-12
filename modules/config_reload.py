@@ -3,9 +3,27 @@
 What reload_config uses to check a new config before applying it: the sections that only take effect on restart, validation of the snapshot, and saving/restoring command config state for rollback. reload_config itself stays in core, where tests patch modules.core.CommandManager."""
 
 import configparser
+from dataclasses import dataclass
+from enum import Enum, auto
 from typing import Any
 
 from .command_manager import CommandManager
+
+
+class ReloadPhase(Enum):
+    VALIDATING = auto()
+    APPLYING = auto()
+    REBUILDING_JOBS = auto()
+    REJECTED = auto()
+    COMMITTED = auto()
+    ROLLED_BACK = auto()
+    ROLLBACK_INCOMPLETE = auto()
+
+
+@dataclass(frozen=True)
+class ReloadResult:
+    phase: ReloadPhase
+    message: str
 
 
 class ConfigReloadMixin:

@@ -11,6 +11,7 @@ import requests
 from modules.service_plugins.weather_service import (
     FORECAST_RETRY_JOB_ID,
     ForecastFetchResult,
+    ForecastPhase,
     WeatherService,
 )
 
@@ -102,6 +103,9 @@ def test_retry_jobs_use_absolute_backoff_offsets(mock_logger):
     third_job = scheduler.add_job.call_args.kwargs
     assert third_job["args"] == [cycle_id, started_at, 3]
     assert third_job["trigger"].run_date == started_at + timedelta(minutes=30)
+    asyncio.run(service._send_daily_forecast_async(cycle_id, started_at, 3))
+    assert scheduler.add_job.call_count == 3
+    assert service._forecast_cycle.phase is ForecastPhase.FETCH_FAILED
 
 
 def test_successful_retry_sends_once_and_stale_attempt_is_ignored(mock_logger):
@@ -113,6 +117,9 @@ def test_successful_retry_sends_once_and_stale_attempt_is_ignored(mock_logger):
         return_value=ForecastFetchResult("Seattle: Clear")
     )
 
+    # A retry callback must match an actual scheduled attempt.
+    assert not asyncio.run(service._send_daily_forecast_async(cycle_id, started_at, 1))
+    service._schedule_forecast_retry(cycle_id, started_at, 0)
     first_result = asyncio.run(
         service._send_daily_forecast_async(cycle_id, started_at, 1)
     )
@@ -177,3 +184,37 @@ def test_expired_absolute_deadline_runs_promptly(mock_logger):
 
     run_date = scheduler.add_job.call_args.kwargs["trigger"].run_date
     assert before + timedelta(seconds=1) <= run_date <= after + timedelta(seconds=1)
+
+
+@pytest.mark.parametrize("result,phase", [(False, ForecastPhase.DECLINED), (None, ForecastPhase.UNKNOWN)])
+async def test_send_claim_is_terminal_even_without_acceptance(mock_logger, result, phase):
+    service = _build_service(mock_logger)
+    cycle = service._begin_forecast_cycle()
+    service._get_weather_forecast_result = AsyncMock(return_value=ForecastFetchResult("Clear"))
+    send = service.bot.command_manager.send_channel_message
+    send.return_value = result
+    if result is None:
+        send.side_effect = TimeoutError()
+    assert not await service._send_daily_forecast_async(*cycle)
+    assert not await service._send_daily_forecast_async(*cycle)
+    assert service._forecast_cycle.phase == phase
+    send.assert_awaited_once()
+
+
+async def test_superseded_fetch_cannot_cancel_current_retry(mock_logger):
+    service = _build_service(mock_logger)
+    service._forecast_scheduler = Mock()
+    cycle = service._begin_forecast_cycle()
+
+    async def fetch():
+        assert not await service._send_daily_forecast_async(*cycle)
+        current = service._begin_forecast_cycle()
+        service._schedule_forecast_retry(*current, 0)
+        service._forecast_scheduler.reset_mock()
+        return ForecastFetchResult("Clear")
+
+    service._get_weather_forecast_result = fetch
+    assert not await service._send_daily_forecast_async(*cycle)
+    service.bot.command_manager.send_channel_message.assert_not_awaited()
+    service._forecast_scheduler.remove_job.assert_not_called()
+    assert service._forecast_cycle.phase == ForecastPhase.WAITING

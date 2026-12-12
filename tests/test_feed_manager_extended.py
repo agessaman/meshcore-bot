@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import sqlite3
 from configparser import ConfigParser
 from datetime import datetime, timezone
 from unittest.mock import AsyncMock, MagicMock, Mock, patch
@@ -646,6 +647,91 @@ class TestQueueAndProcessMessageQueue:
                 (fid, "q1"),
             ).fetchone()[0]
             assert act == 1
+
+
+def test_delivery_rolls_back_and_can_only_complete_once(fm_with_db):
+    fm = fm_with_db
+    db = fm.bot.db_manager
+    _seed_feed_subscription(db)
+    with db.connection() as conn:
+        conn.execute("""INSERT INTO feed_message_queue (feed_id, channel_name, message, item_id)
+                        VALUES (1, 'general', 'post', 'a')""")
+        conn.execute("""CREATE TRIGGER fail_activity BEFORE INSERT ON feed_activity
+                        BEGIN SELECT RAISE(ABORT, 'activity failed'); END""")
+        conn.commit()
+        row = conn.execute("SELECT * FROM feed_message_queue").fetchone()
+    with pytest.raises(sqlite3.IntegrityError, match="activity failed"):
+        fm._complete_delivery(row)
+    with db.connection() as conn:
+        assert conn.execute("SELECT sent_at FROM feed_message_queue").fetchone()[0] is None
+        conn.execute("DROP TRIGGER fail_activity")
+    assert fm._complete_delivery(row)
+    assert not fm._complete_delivery(row)
+    with db.connection() as conn:
+        assert conn.execute("SELECT count(*) FROM feed_activity").fetchone()[0] == 1
+
+
+async def test_accepted_but_uncommitted_delivery_warns_and_observes_cooldown(fm_with_db):
+    fm = fm_with_db
+    db = fm.bot.db_manager
+    _seed_feed_subscription(db)
+    with db.connection() as conn:
+        conn.execute("""INSERT INTO feed_message_queue (feed_id, channel_name, message, item_id)
+                        VALUES (1, 'general', 'post', 'a')""")
+        conn.commit()
+    send = fm.bot.command_manager.send_channel_message = AsyncMock(return_value=True)
+    with patch.object(fm, "_insert_feed_activity", side_effect=sqlite3.OperationalError("busy")):
+        await fm.process_message_queue()
+        await fm.process_message_queue()
+    send.assert_awaited_once()
+    with db.connection() as conn:
+        assert conn.execute("SELECT sent_at FROM feed_message_queue").fetchone()[0] is None
+        assert "Retry may duplicate" in conn.execute("SELECT error_message FROM feed_errors").fetchone()[0]
+
+
+@pytest.mark.parametrize("cooling", [True, False])
+async def test_priority_backlog_cannot_hide_another_due_feed(fm_with_db, cooling):
+    fm = fm_with_db
+    db = fm.bot.db_manager
+    _seed_feed_subscription(db)
+    _seed_feed_subscription(db, 2, "news")
+    with db.connection() as conn:
+        conn.executemany("""INSERT INTO feed_message_queue
+                            (feed_id, channel_name, message, item_id, priority)
+                            VALUES (?, 'news', ?, ?, ?)""",
+                         [(1, 'busy', str(i), 1) for i in range(10000)] + [(2, 'due', 'a', 0)])
+        conn.commit()
+    if cooling:
+        fm._feed_last_send[1] = 1000
+    send = fm.bot.command_manager.send_channel_message = AsyncMock(return_value=True)
+    with patch("modules.feed_manager.time.time", return_value=1000), patch.object(
+        fm, "_delivery_due", wraps=fm._delivery_due
+    ) as due:
+        await fm.process_message_queue()
+    assert [call.args[1] for call in send.await_args_list] == (["due"] if cooling else ["busy", "due"])
+    assert due.call_count <= 102  # two subscriptions and at most one batch
+
+
+async def test_feed_rounds_preserve_priority_fifo_and_batch_limit(fm_with_db):
+    fm = fm_with_db
+    db = fm.bot.db_manager
+    _seed_feed_subscription(db)
+    _seed_feed_subscription(db, 2, "news")
+    with db.connection() as conn:
+        conn.executemany("""INSERT INTO feed_message_queue
+                            (feed_id, channel_name, message, item_id, priority, queued_at)
+                            VALUES (?, 'news', ?, ?, ?, ?)""",
+                         [(1, str(i), str(i), 1, '2026-01-01') for i in range(150)]
+                         + [(2, 'other', 'a', 0, '2026-01-01'),
+                            (1, 'urgent', 'u', 2, '2026-01-02')])
+        conn.commit()
+    # A declined send leaves the feed eligible for another round.
+    send = fm.bot.command_manager.send_channel_message = AsyncMock(return_value=False)
+    with patch.object(fm, "_record_feed_error"):
+        await fm.process_message_queue()
+    assert [call.args[1] for call in send.await_args_list] == [
+        'urgent', 'other', *map(str, range(98))
+    ]
 
 
 class TestPollFeedPosting:
