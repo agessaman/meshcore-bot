@@ -6,6 +6,14 @@ semantic versioning.
 
 ## [Unreleased]
 
+### Fixed
+
+- Daily forecasts ignore duplicate and superseded retries. An older fetch can no longer cancel a newer forecast's retry.
+- Late radio trial results no longer change the failure count after an outage clears. A reconnect stops if shutdown begins while the previous link is closing.
+- Feed delivery records the sent time and activity together. A backlog of delayed messages no longer hides other feeds that are ready to send.
+- Failed config reloads now identify components that could not roll back and tell the operator when a restart is needed.
+- Service health checks reserve one restart per service and cancel pending restarts during shutdown.
+
 ## [1.3.0] - 2026-12-06
 
 ### Added

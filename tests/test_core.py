@@ -12,9 +12,9 @@ from unittest.mock import AsyncMock, MagicMock, patch
 import pytest
 
 from modules.core import MeshCoreBot
-from modules.radio_offline import SendPhase
-from modules.radio_link import RecoveryPhase
 from modules.i18n import Translator
+from modules.radio_link import RecoveryPhase
+from modules.radio_offline import SendPhase
 
 # ---------------------------------------------------------------------------
 # Helpers
