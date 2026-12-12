@@ -378,8 +378,9 @@ The sort function supports:
 Messages are queued and sent at configured intervals to prevent rate limiting:
 
 - `message_send_interval_seconds` - Time between sending messages from the same feed (default: 2.0 seconds)
-- Messages are automatically queued and processed in order
-- Each feed maintains its own send interval
+- Each batch contains up to 100 messages. Feeds still waiting for their send interval are skipped.
+- Each ready feed gets one turn before any feed gets a second turn. Within each round, higher priority goes first, then the oldest queued message.
+- A successful send starts that feed’s cooldown immediately. The bot checks the interval again before sending another message from the same batch.
 
 ## Deduplication
 

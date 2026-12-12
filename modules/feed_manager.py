@@ -7,11 +7,13 @@ Handles polling feeds and sending updates to channels
 import asyncio
 import contextlib  # noqa: F401  importable from this module on dev
 import hashlib
+import heapq
 import json
 import os
 import sqlite3
 import time
 from datetime import datetime, timezone
+from itertools import islice
 from pathlib import Path
 from typing import Any, Optional
 from urllib.parse import urlparse
@@ -822,6 +824,39 @@ class FeedManager:
         interval = msg["message_send_interval_seconds"] or self.default_send_interval
         return last is None or now - last >= interval
 
+    def _select_due_messages(self, now: float, limit: int = 100) -> list[sqlite3.Row]:
+        """Take one message per ready feed per round, in priority order."""
+        with self.bot.db_manager.connection() as conn:
+            conn.row_factory = sqlite3.Row
+            feeds = conn.execute("""
+                SELECT id AS feed_id, message_send_interval_seconds
+                FROM feed_subscriptions AS f
+                WHERE EXISTS (SELECT 1 FROM feed_message_queue AS q
+                              WHERE q.feed_id = f.id AND q.sent_at IS NULL)
+            """)
+            streams = []
+            for feed in feeds:
+                if not self._delivery_due(feed, now):
+                    continue
+                # The partial index supplies the order. Each cursor is lazy,
+                # so the merge reads only a head per feed plus one batch.
+                rows = conn.execute("""
+                    SELECT id, feed_id, channel_name, message, item_id, item_title,
+                           priority, queued_at, ? AS message_send_interval_seconds
+                    FROM feed_message_queue
+                    WHERE feed_id = ? AND sent_at IS NULL
+                    ORDER BY priority DESC, queued_at, id LIMIT ?
+                """, (feed["message_send_interval_seconds"], feed["feed_id"], limit))
+                streams.append(enumerate(rows))
+
+            def order(entry):
+                round_number, row = entry
+                priority = row["priority"]
+                return (round_number, priority is None, -(priority or 0), row["queued_at"] or "", row["id"])
+
+            merged = heapq.merge(*streams, key=order)
+            return [row for _, row in islice(merged, limit)]
+
     async def process_message_queue(self):
         """Process queued feed messages and send them at configured intervals"""
         if self._process_queue_lock is None:
@@ -834,27 +869,8 @@ class FeedManager:
     async def _process_message_queue_inner(self):
         """Body of process_message_queue (runs under _process_queue_lock)."""
         try:
-            with self.bot.db_manager.connection() as conn:
-                conn.row_factory = sqlite3.Row
-                cursor = conn.cursor()
-                cursor.execute('''
-                    SELECT q.id, q.feed_id, q.channel_name, q.message, q.item_id, q.item_title,
-                           f.message_send_interval_seconds
-                    FROM feed_message_queue q
-                    JOIN feed_subscriptions f ON q.feed_id = f.id
-                    WHERE q.sent_at IS NULL
-                    ORDER BY q.priority DESC, q.queued_at ASC
-                ''')
-                # Apply the batch limit to eligible rows so a delayed feed
-                # cannot hide lower-priority work. Close SQLite before I/O.
-                messages = []
-                now = time.time()
-                for msg in cursor:
-                    if self._delivery_due(msg, now):
-                        messages.append(msg)
-                        if len(messages) == 100:
-                            break
-
+            # Open and close SQLite on the worker before awaiting radio I/O.
+            messages = await asyncio.to_thread(self._select_due_messages, time.time())
             for msg in messages:
                 # An earlier send in this batch may have started a cooldown.
                 if not self._delivery_due(msg, time.time()):

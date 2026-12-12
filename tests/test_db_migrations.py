@@ -253,6 +253,25 @@ class TestSchema:
         cursor = conn.cursor()
         assert _column_exists(cursor, "feed_message_queue", "item_id") is True
 
+    def test_upgrade_from_25_indexes_pending_feed_order(self, runner, conn):
+        runner._ensure_version_table()
+        for version, description, migrate in MIGRATIONS:
+            if version <= 25:
+                runner._apply(version, description, migrate)
+        conn.execute("""INSERT INTO feed_message_queue (feed_id, channel_name, message)
+                        VALUES (1, 'news', 'pending')""")
+        conn.commit()
+        runner.run()
+        runner.run()
+        assert 26 in runner._applied_versions()
+        assert conn.execute("SELECT message FROM feed_message_queue").fetchone()[0] == "pending"
+        plan = conn.execute("""EXPLAIN QUERY PLAN SELECT id, message FROM feed_message_queue
+                               WHERE feed_id = ? AND sent_at IS NULL
+                               ORDER BY priority DESC, queued_at, id LIMIT 100""", (1,))
+        details = " ".join(row[3] for row in plan)
+        assert "idx_fmq_pending_feed_order" in details
+        assert "TEMP B-TREE" not in details
+
     def test_feed_queue_unique_index_deduplicates_valid_ids(self, conn):
         conn.execute(
             """
