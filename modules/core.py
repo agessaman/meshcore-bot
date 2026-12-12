@@ -346,7 +346,6 @@ class MeshCoreBot(ServiceSupervisorMixin, RadioLinkMixin, RadioOfflineBreaker, D
 
         # Transport reconnect (serial/BLE/TCP) — lock created when event loop runs
         self._transport_reconnect_lock: asyncio.Lock | None = None
-        self._transport_reconnect_in_progress = False
         # Web-viewer reboot/reconnect ops in flight (a count, since they can overlap)
         self._radio_relinks_in_progress = 0
 

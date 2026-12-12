@@ -13,6 +13,7 @@ import pytest
 
 from modules.core import MeshCoreBot
 from modules.radio_offline import SendPhase
+from modules.radio_link import RecoveryPhase
 from modules.i18n import Translator
 
 # ---------------------------------------------------------------------------
@@ -702,7 +703,7 @@ class TestTransportReconnect:
 
     def test_schedule_skips_when_already_in_progress(self, tmp_path):
         bot = self._make_bot(tmp_path)
-        bot._transport_reconnect_in_progress = True
+        bot._recovery_phase = RecoveryPhase.QUEUED
         asyncio.run(bot._schedule_transport_reconnect("tcp_disconnect"))
         assert bot._transport_reconnect_in_progress is True
 
@@ -722,9 +723,37 @@ class TestTransportReconnect:
         mock_meta.assert_called_once_with(False)
         mock_create_task.assert_called_once()
 
+    async def test_stop_during_stale_disconnect_prevents_reopening(self, tmp_path):
+        bot = self._make_bot(tmp_path)
+        bot.meshcore = MagicMock()
+        bot.meshcore.disconnect = AsyncMock(side_effect=bot._shutdown_event.set)
+        bot.connect = AsyncMock()
+        assert not await bot._attempt_reconnect()
+        bot.connect.assert_not_awaited()
+        assert bot._recovery_phase is RecoveryPhase.IDLE
+
+    async def test_cancel_during_backoff_releases_recovery(self, tmp_path):
+        bot = self._make_bot(tmp_path)
+        bot.meshcore = None
+
+        async def fail_connect():
+            assert bot._recovery_phase is RecoveryPhase.CONNECTING
+            return False
+
+        async def cancel(delay):
+            assert bot._recovery_phase is RecoveryPhase.BACKOFF
+            raise asyncio.CancelledError
+
+        bot.connect = fail_connect
+        with patch("modules.radio_link.asyncio.sleep", cancel):
+            with pytest.raises(asyncio.CancelledError):
+                await bot._attempt_reconnect()
+        assert bot._recovery_phase is RecoveryPhase.IDLE
+        assert not bot.keep_running
+
     def test_run_transport_reconnect_clears_in_progress_on_failure(self, tmp_path):
         bot = self._make_bot(tmp_path)
-        bot._transport_reconnect_in_progress = True
+        bot._recovery_phase = RecoveryPhase.QUEUED
 
         async def fake_attempt():
             return False
@@ -793,7 +822,7 @@ class TestTransportReconnect:
         bot = self._make_bot(tmp_path, connection_type="tcp")
         bot.meshcore = None
         # _schedule_transport_reconnect sets this before handing off to the task
-        bot._transport_reconnect_in_progress = True
+        bot._recovery_phase = RecoveryPhase.QUEUED
         seen_during_connect = []
 
         async def fake_connect():
@@ -810,7 +839,7 @@ class TestTransportReconnect:
 
     def test_keep_running_false_after_reconnect_gives_up(self, tmp_path):
         bot = self._make_bot(tmp_path)
-        bot._transport_reconnect_in_progress = True
+        bot._recovery_phase = RecoveryPhase.QUEUED
 
         async def fake_attempt():
             bot.connected = False
@@ -823,7 +852,7 @@ class TestTransportReconnect:
     def test_keep_running_false_on_shutdown_mid_reconnect(self, tmp_path):
         bot = self._make_bot(tmp_path)
         bot.connected = False
-        bot._transport_reconnect_in_progress = True
+        bot._recovery_phase = RecoveryPhase.QUEUED
         assert bot.keep_running is True
         bot._shutdown_event.set()
         assert bot.keep_running is False
