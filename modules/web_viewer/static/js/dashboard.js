@@ -1220,7 +1220,7 @@
         const row = document.createElement('div');
         row.className = 'top-list-row';
         const identity = document.createElement('div');
-        identity.className = 'd-flex align-items-center gap-2 top-list-row__name';
+        identity.className = 'd-flex align-items-center gap-2 top-list-row__identity';
         const label = makeTextElement('span', name, 'fw-semibold top-list-row__name');
         label.title = String(name ?? '');
         identity.append(makeTextElement('span', rank, 'top-list-row__rank'), label);
