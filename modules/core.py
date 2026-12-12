@@ -342,7 +342,7 @@ class MeshCoreBot(ServiceSupervisorMixin, RadioLinkMixin, RadioOfflineBreaker, D
 
         # Service plugin restart state (name -> timestamp of last failed restart)
         self._service_restart_failures: dict[str, float] = {}
-        self._service_restarting: set = set()
+        self._service_restarting = {}
 
         # Transport reconnect (serial/BLE/TCP) — lock created when event loop runs
         self._transport_reconnect_lock: asyncio.Lock | None = None
@@ -1228,6 +1228,8 @@ class MeshCoreBot(ServiceSupervisorMixin, RadioLinkMixin, RadioOfflineBreaker, D
             # Stop feed manager
             if self.feed_manager:
                 await self.feed_manager.stop()
+
+            await self._cancel_service_restarts()
 
             # Stop all loaded services
             for service_name, service_instance in self.services.items():
