@@ -773,16 +773,19 @@ class FeedManager:
         except Exception as e:
             self.logger.error(f"Error updating feed last item ID: {e}")
 
+    @staticmethod
+    def _insert_feed_activity(conn: sqlite3.Connection, feed_id: int, item_id: str, item_title: str) -> None:
+        conn.execute(
+            """INSERT INTO feed_activity (feed_id, item_id, item_title, message_sent)
+               VALUES (?, ?, ?, 1)""",
+            (feed_id, item_id, item_title[:200]),
+        )
+
     def _record_feed_activity(self, feed_id: int, item_id: str, item_title: str):
-        """Record that a feed item was processed"""
+        """Record activity outside the queue delivery transaction."""
         try:
-            with self.bot.db_manager.connection() as conn:
-                cursor = conn.cursor()
-                cursor.execute('''
-                    INSERT INTO feed_activity (feed_id, item_id, item_title, message_sent)
-                    VALUES (?, ?, ?, 1)
-                ''', (feed_id, item_id, item_title[:200]))  # Limit title length
-                conn.commit()
+            with self.bot.db_manager.connection() as conn, conn:
+                self._insert_feed_activity(conn, feed_id, item_id, item_title)
         except Exception as e:
             self.logger.error(f"Error recording feed activity: {e}")
 
@@ -811,11 +814,7 @@ class FeedManager:
                 return False
             # Legacy rows predating item IDs have no identity to deduplicate.
             if msg["item_id"] is not None:
-                conn.execute(
-                    """INSERT INTO feed_activity (feed_id, item_id, item_title, message_sent)
-                       VALUES (?, ?, ?, 1)""",
-                    (msg["feed_id"], msg["item_id"], (msg["item_title"] or "")[:200]),
-                )
+                self._insert_feed_activity(conn, msg["feed_id"], msg["item_id"], msg["item_title"] or "")
             return True
 
     def _delivery_due(self, msg: sqlite3.Row, now: float) -> bool:
@@ -865,23 +864,27 @@ class FeedManager:
                 message_text = msg['message']
                 item_title = msg['item_title'] or ''
 
-                # Send the message
                 try:
-                    success = await self.bot.command_manager.send_channel_message(channel_name, message_text)
-
-                    if success:
-                        self._feed_last_send[feed_id] = time.time()
-                        if self._complete_delivery(msg):
-                            self.logger.debug(f"Sent queued feed message to {channel_name}: {item_title[:50]}")
-                    else:
-                        self.logger.warning(f"Failed to send queued feed message to channel {channel_name}")
-                        self._record_feed_error(feed_id, 'channel', f"Failed to send to channel {channel_name}")
-                        # Don't mark as sent, will retry later
-
+                    accepted = await self.bot.command_manager.send_channel_message(channel_name, message_text)
                 except Exception as e:
                     self.logger.error(f"Error sending queued feed message: {e}")
                     self._record_feed_error(feed_id, 'other', str(e))
-                    # Don't mark as sent, will retry later
+                    continue
+
+                if not accepted:
+                    self.logger.warning(f"Failed to send queued feed message to channel {channel_name}")
+                    self._record_feed_error(feed_id, 'channel', f"Failed to send to channel {channel_name}")
+                    continue
+
+                # Acceptance starts pacing even when the database write fails.
+                self._feed_last_send[feed_id] = time.time()
+                try:
+                    if self._complete_delivery(msg):
+                        self.logger.debug(f"Sent queued feed message to {channel_name}: {item_title[:50]}")
+                except Exception as e:
+                    warning = f"Feed message {msg['id']} accepted but completion failed. Retry may duplicate it: {e}"
+                    self.logger.error(warning)
+                    self._record_feed_error(feed_id, 'other', warning)
 
         except Exception as e:
             db_path = getattr(self, 'db_path', 'unknown')

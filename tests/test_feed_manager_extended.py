@@ -672,6 +672,24 @@ def test_delivery_rolls_back_and_can_only_complete_once(fm_with_db):
         assert conn.execute("SELECT count(*) FROM feed_activity").fetchone()[0] == 1
 
 
+async def test_accepted_but_uncommitted_delivery_warns_and_observes_cooldown(fm_with_db):
+    fm = fm_with_db
+    db = fm.bot.db_manager
+    _seed_feed_subscription(db)
+    with db.connection() as conn:
+        conn.execute("""INSERT INTO feed_message_queue (feed_id, channel_name, message, item_id)
+                        VALUES (1, 'general', 'post', 'a')""")
+        conn.commit()
+    send = fm.bot.command_manager.send_channel_message = AsyncMock(return_value=True)
+    with patch.object(fm, "_insert_feed_activity", side_effect=sqlite3.OperationalError("busy")):
+        await fm.process_message_queue()
+        await fm.process_message_queue()
+    send.assert_awaited_once()
+    with db.connection() as conn:
+        assert conn.execute("SELECT sent_at FROM feed_message_queue").fetchone()[0] is None
+        assert "Retry may duplicate" in conn.execute("SELECT error_message FROM feed_errors").fetchone()[0]
+
+
 async def test_due_feed_behind_delayed_priority_backlog(fm_with_db):
     fm = fm_with_db
     db = fm.bot.db_manager
