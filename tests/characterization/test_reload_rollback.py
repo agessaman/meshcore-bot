@@ -150,3 +150,25 @@ def test_successful_reload_replaces_rolled_back_state(tmp_path):
     assert bot.command_manager is before["command_manager"]
     assert bot.tx_delay_ms == 900
     assert bot.config.getint("Bot", "rate_limit_seconds") == 25
+
+
+def test_incomplete_rollback_reports_both_failures_and_attempts_old_jobs(tmp_path):
+    from modules.config_reload import ReloadPhase
+
+    config = tmp_path / "config.ini"
+    db = tmp_path / "bot.db"
+    _write(config, db, rate=10, tx_delay=250)
+    bot = MeshCoreBot(config_file=str(config))
+    _write(config, db, rate=25, tx_delay=900)
+    with patch.object(bot.region_warning_monitor, "reload_config",
+                      side_effect=[None, RuntimeError("monitor rollback")]), patch.object(
+        bot.scheduler, "setup_scheduled_messages",
+        side_effect=[RuntimeError("job apply"), RuntimeError("job rollback")],
+    ) as jobs:
+        result = bot._reload_config_result()
+    assert jobs.call_count == 2
+    assert result.phase is ReloadPhase.ROLLBACK_INCOMPLETE
+    assert "job apply" in result.message
+    assert "region monitor, scheduler" in result.message
+    assert "Restart required" in result.message
+    assert bot.tx_delay_ms == 250
