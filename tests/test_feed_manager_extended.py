@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import asyncio
 import json
+import sqlite3
+import time
 from configparser import ConfigParser
 from datetime import datetime, timezone
 from unittest.mock import AsyncMock, MagicMock, Mock, patch
@@ -646,6 +648,45 @@ class TestQueueAndProcessMessageQueue:
                 (fid, "q1"),
             ).fetchone()[0]
             assert act == 1
+
+
+def test_delivery_rolls_back_and_can_only_complete_once(fm_with_db):
+    fm = fm_with_db
+    db = fm.bot.db_manager
+    _seed_feed_subscription(db)
+    with db.connection() as conn:
+        conn.execute("""INSERT INTO feed_message_queue (feed_id, channel_name, message, item_id)
+                        VALUES (1, 'general', 'post', 'a')""")
+        conn.execute("""CREATE TRIGGER fail_activity BEFORE INSERT ON feed_activity
+                        BEGIN SELECT RAISE(ABORT, 'activity failed'); END""")
+        conn.commit()
+        row = conn.execute("SELECT * FROM feed_message_queue").fetchone()
+    with pytest.raises(sqlite3.IntegrityError, match="activity failed"):
+        fm._complete_delivery(row)
+    with db.connection() as conn:
+        assert conn.execute("SELECT sent_at FROM feed_message_queue").fetchone()[0] is None
+        conn.execute("DROP TRIGGER fail_activity")
+    assert fm._complete_delivery(row)
+    assert not fm._complete_delivery(row)
+    with db.connection() as conn:
+        assert conn.execute("SELECT count(*) FROM feed_activity").fetchone()[0] == 1
+
+
+async def test_due_feed_behind_delayed_priority_backlog(fm_with_db):
+    fm = fm_with_db
+    db = fm.bot.db_manager
+    _seed_feed_subscription(db)
+    _seed_feed_subscription(db, 2, "news")
+    with db.connection() as conn:
+        conn.executemany("""INSERT INTO feed_message_queue
+                            (feed_id, channel_name, message, item_id, priority)
+                            VALUES (?, 'news', ?, ?, ?)""",
+                         [(1, 'delayed', str(i), 1) for i in range(100)] + [(2, 'due', 'a', 0)])
+        conn.commit()
+    fm._feed_last_send[1] = time.time()
+    send = fm.bot.command_manager.send_channel_message = AsyncMock(return_value=True)
+    await fm.process_message_queue()
+    send.assert_awaited_once_with("news", "due")
 
 
 class TestPollFeedPosting:
