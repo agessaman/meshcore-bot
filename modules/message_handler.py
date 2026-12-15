@@ -63,6 +63,7 @@ from .utils import (
 _DUPLICATE_MESSAGE_WINDOW_SECONDS = 5.0
 _DUPLICATE_MESSAGE_CACHE_MAX = 512
 _DM_CONTACT_REFRESH_INTERVAL = 30.0
+_DM_CONTACT_REFRESH_CACHE_MAX = 256
 
 
 class MessageHandler(MeshGraphRecorderMixin, ContactEventsMixin, RfCorrelationMixin, RfLogMixin, ChannelMessageMixin):
@@ -77,7 +78,9 @@ class MessageHandler(MeshGraphRecorderMixin, ContactEventsMixin, RfCorrelationMi
     def __init__(self, bot: Any) -> None:
         self.bot = bot
         self.logger = bot.logger
-        self._next_dm_contact_refresh = 0.0
+        # Per-sender throttle for contact refreshes on unknown DM prefixes, so one
+        # stranger can't hold off the refresh for an admin added after startup.
+        self._next_dm_contact_refresh: OrderedDict[str, float] = OrderedDict()
         # Cache for storing SNR and RSSI data from RF log events (bounded LRU)
         self.snr_cache: OrderedDict[str, float] = OrderedDict()
         self.rssi_cache: OrderedDict[str, float] = OrderedDict()
@@ -298,9 +301,12 @@ class MessageHandler(MeshGraphRecorderMixin, ContactEventsMixin, RfCorrelationMi
                 return contact
 
         now = time.monotonic()
-        if now < self._next_dm_contact_refresh:
+        if now < self._next_dm_contact_refresh.get(prefix, 0.0):
             return None
-        self._next_dm_contact_refresh = now + _DM_CONTACT_REFRESH_INTERVAL
+        self._next_dm_contact_refresh[prefix] = now + _DM_CONTACT_REFRESH_INTERVAL
+        self._next_dm_contact_refresh.move_to_end(prefix)
+        while len(self._next_dm_contact_refresh) > _DM_CONTACT_REFRESH_CACHE_MAX:
+            self._next_dm_contact_refresh.popitem(last=False)
         try:
             # follow=True includes dirty snapshots. The command serializer locks the frame.
             await mc.ensure_contacts(follow=True)

@@ -551,6 +551,19 @@ class TestHandleContactMessage:
         else:
             mc.ensure_contacts.assert_awaited_once_with(follow=True)
 
+    async def test_dm_contact_refresh_throttle_is_per_sender(self, handler):
+        self._setup_handler(handler)
+        mc = handler.bot.meshcore
+        mc.contacts = {}
+        mc.pending_contacts = {}
+        mc.ensure_contacts = AsyncMock(return_value=False)
+
+        assert await handler._resolve_dm_contact("111111111111") is None
+        assert await handler._resolve_dm_contact("111111111111") is None
+        assert await handler._resolve_dm_contact("222222222222") is None
+
+        assert mc.ensure_contacts.await_count == 2
+
     async def test_no_payload_returns_early(self, handler):
         self._setup_handler(handler)
         event = Mock(spec=[])

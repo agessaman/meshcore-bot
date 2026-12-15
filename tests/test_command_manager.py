@@ -93,6 +93,21 @@ async def test_admin_command_on_cooldown(cm_bot, key, expected):
 
 
 @pytest.mark.asyncio
+async def test_admin_denial_checks_acl_once(cm_bot):
+    cm_bot.config["Admin_ACL"] = {"admin_pubkeys": "a" * 64}
+    command = ReloadCommand(cm_bot)
+    manager = make_manager(cm_bot, commands={"reload": command})
+    manager.send_response = AsyncMock()
+    message = mock_message(content="reload", is_dm=True, sender_pubkey="b" * 64)
+
+    with patch.object(command, "_check_admin_access", wraps=command._check_admin_access) as check:
+        await manager.execute_commands(message)
+
+    check.assert_called_once_with(message)
+    assert manager.send_response.await_args.args[1].startswith("errors.access_denied")
+
+
+@pytest.mark.asyncio
 async def test_disabled_admin_command_silently_falls_through(cm_bot):
     cm_bot.config["Admin_ACL"] = {"admin_pubkeys": "a" * 64}
     cm_bot.config["Status_Command"] = {"enabled": "false"}

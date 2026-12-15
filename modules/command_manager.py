@@ -2250,7 +2250,7 @@ class CommandManager:
                             await self.send_response(message, error_msg)
                             response_sent = True
                         # Otherwise, silently ignore (channel not configured for this command)
-                    elif command.requires_admin_access() and not command._check_admin_access(message):
+                    elif command.requires_admin_access() and command.admin_access_denied(message):
                         error_msg = command.translate('errors.access_denied', command=command_name)
                         await self.send_response(message, error_msg)
                         response_sent = True
