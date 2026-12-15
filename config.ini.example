@@ -521,6 +521,10 @@ auto_detect_language = false
 [Admin_ACL]
 # Admin Access Control List (ACL) for restricted commands
 # Only users with public keys listed here can execute admin commands
+# Admin commands only work by direct message (DM).
+# The sending device must be a contact on the bot's radio.
+# Enter the full public key of the device you DM the bot from, without quotes.
+# Do not use the bot's own radio key.
 #
 # SECURITY IMPORTANT:
 # - Public keys MUST be exactly 64 hexadecimal characters (ed25519 format)

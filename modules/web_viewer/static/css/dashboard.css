@@ -409,7 +409,13 @@
     border-top: 1px solid var(--border-color);
 }
 
+.top-list-row__identity {
+    flex: 1 1 auto;
+    min-width: 0;
+}
+
 .top-list-row__name {
+    min-width: 0;
     overflow: hidden;
     text-overflow: ellipsis;
     white-space: nowrap;
@@ -417,6 +423,7 @@
 
 .top-list-row__rank {
     flex: 0 0 1.5rem;
+    width: 1.5rem;
     color: var(--text-muted);
     font-variant-numeric: tabular-nums;
     text-align: right;
