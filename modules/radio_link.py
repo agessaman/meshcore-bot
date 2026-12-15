@@ -11,6 +11,7 @@ import contextvars
 import functools
 import time
 from collections.abc import AsyncIterator
+from enum import Enum, auto
 from typing import Any
 
 import meshcore
@@ -65,6 +66,15 @@ def _serialize_command_frames(bot: RadioLinkMixin, commands: Any) -> bool:
 
 
 
+class RecoveryPhase(Enum):
+    """Automatic recovery only. Manual relinks can queue independently."""
+
+    IDLE = auto()
+    QUEUED = auto()
+    CONNECTING = auto()
+    BACKOFF = auto()
+
+
 class RadioLinkMixin:
     """Mixed into MeshCoreBot."""
 
@@ -80,7 +90,7 @@ class RadioLinkMixin:
     _relink_lock_owner: Any
     _shutdown_event: Any
     _tcp_probe_fail_count: Any
-    _transport_reconnect_in_progress: Any
+    _recovery_phase = RecoveryPhase.IDLE
     _transport_reconnect_lock: Any
     channel_manager: Any
     config: Any
@@ -94,6 +104,13 @@ class RadioLinkMixin:
     setup_message_handlers: Any
     transmission_tracker: Any
     wait_for_contacts: Any
+
+    @property
+    def _transport_reconnect_in_progress(self) -> bool:
+        return self._recovery_phase is not RecoveryPhase.IDLE
+
+    def _recovery_interrupted(self) -> bool:
+        return self._shutdown_event.is_set() or self._manual_radio_disconnect
 
     @property
     def is_radio_zombie(self) -> bool:
@@ -121,7 +138,13 @@ class RadioLinkMixin:
         max_delay = self.config.getfloat('Connection', 'reconnect_max_delay_seconds', fallback=60.0)
 
         async with self._relink_guard():
-            return await self._reconnect_until_shutdown(max_retries, delay, max_delay)
+            # Startup invokes this directly. A transport task owns its
+            # reservation until it has handled the retry result.
+            previous = self._recovery_phase
+            try:
+                return await self._reconnect_until_shutdown(max_retries, delay, max_delay)
+            finally:
+                self._recovery_phase = previous
 
     async def _reconnect_until_shutdown(
         self, max_retries: int, delay: float, max_delay: float
@@ -131,13 +154,12 @@ class RadioLinkMixin:
         Caller holds the relink lock, so this does not take it again.
         """
         attempt = 0
-        while not self._shutdown_event.is_set():
-            if self._manual_radio_disconnect:
-                return False
+        while not self._recovery_interrupted():
             if max_retries > 0 and attempt >= max_retries:
                 self.logger.error(f"Reconnect failed after {max_retries} attempt(s), giving up")
                 return False
 
+            self._recovery_phase = RecoveryPhase.CONNECTING
             attempt += 1
             retry_label = f"{attempt}/{max_retries}" if max_retries > 0 else str(attempt)
             self.logger.info(f"Reconnect attempt {retry_label}...")
@@ -152,6 +174,8 @@ class RadioLinkMixin:
                 except Exception:
                     pass
 
+            if self._recovery_interrupted():
+                return False
             if await self.connect():
                 self.logger.info("Reconnected successfully")
                 if hasattr(self, 'transmission_tracker') and self.transmission_tracker:
@@ -161,6 +185,7 @@ class RadioLinkMixin:
             self.logger.warning(
                 f"Reconnect attempt {retry_label} failed, retrying in {delay:.0f}s..."
             )
+            self._recovery_phase = RecoveryPhase.BACKOFF
             # Interruptible sleep so shutdown isn't delayed
             elapsed = 0.0
             while elapsed < delay and not self._shutdown_event.is_set():
@@ -216,13 +241,19 @@ class RadioLinkMixin:
             return
 
         scheduled_for = self.meshcore
-        self._transport_reconnect_in_progress = True
+        self._recovery_phase = RecoveryPhase.QUEUED
         self.logger.warning(
             "Transport disconnect detected (%s), scheduling reconnect...",
             reason,
         )
         self._update_radio_connected_metadata(False)
-        asyncio.create_task(self._run_transport_reconnect(scheduled_for))
+        reconnect = self._run_transport_reconnect(scheduled_for)
+        try:
+            asyncio.create_task(reconnect)
+        except BaseException:
+            reconnect.close()
+            self._recovery_phase = RecoveryPhase.IDLE
+            raise
 
     async def _run_transport_reconnect(self, scheduled_for: Any = None) -> None:
         """Run reconnect with the relink lock; clear in-progress flag when done.
@@ -233,7 +264,7 @@ class RadioLinkMixin:
         """
         try:
             async with self._relink_guard():
-                if self._shutdown_event.is_set() or self._manual_radio_disconnect:
+                if self._recovery_interrupted():
                     return
                 if self._replaced_since_scheduled(scheduled_for):
                     self.logger.info(
@@ -242,12 +273,12 @@ class RadioLinkMixin:
                     )
                     return
                 if not await self._attempt_reconnect():
-                    if self._manual_radio_disconnect or self._shutdown_event.is_set():
+                    if self._recovery_interrupted():
                         return
                     self.logger.error("Could not reconnect, shutting down")
                     self.connected = False
         finally:
-            self._transport_reconnect_in_progress = False
+            self._recovery_phase = RecoveryPhase.IDLE
 
     def _replaced_since_scheduled(self, scheduled_for: Any) -> bool:
         """True when ``self.meshcore`` is a newer connection than ``scheduled_for``."""

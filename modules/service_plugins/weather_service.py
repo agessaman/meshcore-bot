@@ -13,8 +13,9 @@ import secrets
 import threading
 import time
 import xml.dom.minidom
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import datetime, timedelta, timezone
+from enum import Enum, auto
 from typing import Any, Optional
 from urllib.parse import urlsplit
 
@@ -67,6 +68,25 @@ BLITZ_RECONNECT_MIN_SECONDS = 5.0
 BLITZ_RECONNECT_MAX_SECONDS = 300.0
 BLITZ_STABLE_SESSION_SECONDS = 60.0
 BLITZ_CONNACK_TIMEOUT_SECONDS = 10.0
+
+
+class ForecastPhase(Enum):
+    STOPPED = auto()
+    READY = auto()
+    FETCHING = auto()
+    WAITING = auto()
+    FETCH_FAILED = auto()
+    SENDING = auto()
+    ACCEPTED = auto()
+    DECLINED = auto()
+    UNKNOWN = auto()
+
+
+@dataclass(frozen=True)
+class ForecastCycle:
+    id: int = 0
+    phase: ForecastPhase = ForecastPhase.STOPPED
+    attempt: int = 0
 
 
 @dataclass(frozen=True)
@@ -240,8 +260,7 @@ class WeatherService(BaseServicePlugin):
         self._rain_task: Optional[asyncio.Task] = None
         self._forecast_scheduler: Optional[BackgroundScheduler] = None
         self._forecast_cycle_lock = threading.Lock()
-        self._forecast_cycle_id = 0
-        self._forecast_sent_cycle_id: Optional[int] = None
+        self._forecast_cycle = ForecastCycle()
         self._running = False
 
         # Rain nowcast episode state (dedup): which notice has fired for the
@@ -405,7 +424,9 @@ class WeatherService(BaseServicePlugin):
 
         cancels all background tasks and closes connections.
         """
-        self._running = False
+        with self._forecast_cycle_lock:
+            self._running = False
+            self._forecast_cycle = ForecastCycle(self._forecast_cycle.id)
         self.logger.info("Stopping weather service")
 
         # Cancel background tasks
@@ -483,27 +504,17 @@ class WeatherService(BaseServicePlugin):
 
     def _begin_forecast_cycle(self) -> tuple[int, datetime]:
         with self._forecast_cycle_lock:
-            self._forecast_cycle_id += 1
-            cycle_id = self._forecast_cycle_id
-            self._forecast_sent_cycle_id = None
-        self._cancel_forecast_retry()
+            cycle_id = self._forecast_cycle.id + 1
+            self._forecast_cycle = ForecastCycle(cycle_id, ForecastPhase.READY)
+            self._cancel_forecast_retry()
         return cycle_id, datetime.now(timezone.utc)
 
-    def _forecast_cycle_is_pending(self, cycle_id: int) -> bool:
+    def _advance_forecast(self, expected: ForecastCycle, phase: ForecastPhase) -> bool:
+        """Only the current attempt may advance, even across scheduler threads."""
         with self._forecast_cycle_lock:
-            return (
-                cycle_id == self._forecast_cycle_id
-                and self._forecast_sent_cycle_id != cycle_id
-            )
-
-    def _claim_forecast_send(self, cycle_id: int) -> bool:
-        with self._forecast_cycle_lock:
-            if (
-                cycle_id != self._forecast_cycle_id
-                or self._forecast_sent_cycle_id == cycle_id
-            ):
+            if not self._running or self._forecast_cycle != expected:
                 return False
-            self._forecast_sent_cycle_id = cycle_id
+            self._forecast_cycle = replace(expected, phase=phase)
             return True
 
     def _schedule_forecast_retry(
@@ -532,10 +543,10 @@ class WeatherService(BaseServicePlugin):
             retry_at = now + timedelta(seconds=1)
 
         with self._forecast_cycle_lock:
-            if (
-                cycle_id != self._forecast_cycle_id
-                or self._forecast_sent_cycle_id == cycle_id
-            ):
+            cycle = self._forecast_cycle
+            if (not self._running or cycle.id != cycle_id
+                    or cycle.phase not in (ForecastPhase.READY, ForecastPhase.FETCHING)
+                    or cycle.attempt != retry_attempt):
                 return
             scheduler.add_job(
                 self._send_daily_forecast_retry,
@@ -544,6 +555,7 @@ class WeatherService(BaseServicePlugin):
                 args=[cycle_id, cycle_started_at, next_attempt],
                 replace_existing=True,
             )
+            self._forecast_cycle = ForecastCycle(cycle_id, ForecastPhase.WAITING, next_attempt)
         self.logger.warning(
             "Daily weather forecast will retry at %s (attempt %d/%d)",
             retry_at.isoformat(),
@@ -620,7 +632,7 @@ class WeatherService(BaseServicePlugin):
         cycle_started_at: datetime,
         retry_attempt: int,
     ) -> None:
-        if not self._running or not self._forecast_cycle_is_pending(cycle_id):
+        if not self._running:
             return
         self._run_daily_forecast(cycle_id, cycle_started_at, retry_attempt)
 
@@ -680,8 +692,14 @@ class WeatherService(BaseServicePlugin):
         Fetches the forecast and sends it to the configured channel.
         Uses Open-Meteo for weather data and manages its own error logging.
         """
-        if cycle_id is not None and not self._forecast_cycle_is_pending(cycle_id):
-            return False
+        # Direct, unscheduled requests do not participate in a daily cycle.
+        attempt = None
+        if cycle_id is not None:
+            ready = ForecastPhase.WAITING if retry_attempt else ForecastPhase.READY
+            expected = ForecastCycle(cycle_id, ready, retry_attempt)
+            if not self._advance_forecast(expected, ForecastPhase.FETCHING):
+                return False
+            attempt = replace(expected, phase=ForecastPhase.FETCHING)
 
         try:
             result = await self._get_weather_forecast_result()
@@ -698,27 +716,35 @@ class WeatherService(BaseServicePlugin):
                 return False
 
             if result.text and result.text != error_label:
-                if cycle_id is not None and not self._claim_forecast_send(cycle_id):
-                    return False
-                self._cancel_forecast_retry()
+                if attempt is not None:
+                    if not self._advance_forecast(attempt, ForecastPhase.SENDING):
+                        return False
+                    attempt = replace(attempt, phase=ForecastPhase.SENDING)
                 daily_label = self._translate('services.weather_service.daily_weather')
                 sent = await self.bot.command_manager.send_channel_message(
                     self.weather_channel,
                     f"🌤️ {daily_label}: {result.text}",
                     scope=self.get_mesh_flood_scope(),
                 )
+                if attempt is not None:
+                    outcome = ForecastPhase.ACCEPTED if sent else ForecastPhase.DECLINED
+                    self._advance_forecast(attempt, outcome)
                 if sent:
                     self.logger.info(f"Daily weather forecast sent to {self.weather_channel}")
                 else:
                     self.logger.warning(f"Daily weather forecast could not be sent to {self.weather_channel}")
                 return bool(sent)
             else:
-                self._cancel_forecast_retry()
                 self.logger.warning("Failed to get weather forecast for daily update")
                 return False
         except Exception as e:
             self.logger.error(f"Error sending daily weather forecast: {e}")
             return False
+        finally:
+            # Retry scheduling and completed sends already left this phase.
+            if attempt is not None:
+                failure = ForecastPhase.UNKNOWN if attempt.phase is ForecastPhase.SENDING else ForecastPhase.FETCH_FAILED
+                self._advance_forecast(attempt, failure)
 
     async def _get_weather_forecast(self) -> str:
         """Get weather forecast for configured position using Open-Meteo API.

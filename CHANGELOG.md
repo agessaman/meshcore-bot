@@ -13,6 +13,11 @@ semantic versioning.
 ### Fixed
 
 - Admin commands now recognize DM senders added to the radio's contacts after startup. Admins on cooldown now see the remaining wait time instead of an access denial ([#421](https://github.com/agessaman/meshcore-bot/issues/421)).
+- Daily forecasts ignore duplicate and superseded retries. An older fetch can no longer cancel a newer forecast's retry.
+- Late radio trial results no longer change the failure count after an outage clears. A reconnect stops if shutdown begins while the previous link is closing.
+- Feed delivery records the sent time and activity together. Ready feeds take turns so one backlog cannot fill the batch. Migration 26 indexes pending messages by feed to skip delayed backlogs.
+- Failed config reloads now identify components that could not roll back and tell the operator when a restart is needed.
+- Service health checks reserve one restart per service and cancel pending restarts during shutdown.
 
 ## [1.3.0] - 2026-12-06
 

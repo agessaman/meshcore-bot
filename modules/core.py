@@ -31,7 +31,7 @@ from meshcore import EventType
 from .admin_server import BotAdminServer
 from .channel_manager import ChannelManager
 from .command_manager import CommandManager
-from .config_reload import ConfigReloadMixin
+from .config_reload import ConfigReloadMixin, ReloadPhase, ReloadResult
 from .db_manager import AsyncDBManager, DBManager
 from .device_setup import DeviceSetupMixin
 from .feed_manager import FeedManager
@@ -177,7 +177,8 @@ class MeshCoreBot(ServiceSupervisorMixin, RadioLinkMixin, RadioOfflineBreaker, D
         self._radio_zombie_detected = False
         self._radio_fail_count = 0
         self._tcp_probe_fail_count = 0
-        self._radio_offline = False
+        self._radio_offline_lock = threading.Lock()
+        self._radio_offline_publish_lock = threading.RLock()
         self._send_consecutive_failures = 0
         self._last_radio_probe: float | None = None
         self._last_health_update = 0.0
@@ -341,11 +342,10 @@ class MeshCoreBot(ServiceSupervisorMixin, RadioLinkMixin, RadioOfflineBreaker, D
 
         # Service plugin restart state (name -> timestamp of last failed restart)
         self._service_restart_failures: dict[str, float] = {}
-        self._service_restarting: set = set()
+        self._service_restarting = {}
 
         # Transport reconnect (serial/BLE/TCP) — lock created when event loop runs
         self._transport_reconnect_lock: asyncio.Lock | None = None
-        self._transport_reconnect_in_progress = False
         # Web-viewer reboot/reconnect ops in flight (a count, since they can overlap)
         self._radio_relinks_in_progress = 0
 
@@ -566,11 +566,17 @@ class MeshCoreBot(ServiceSupervisorMixin, RadioLinkMixin, RadioOfflineBreaker, D
             Tuple[bool, str]: (success, message) tuple indicating if reload succeeded
                 and a descriptive message.
         """
+        result = self._reload_config_result()
+        return result.phase is ReloadPhase.COMMITTED, result.message
+
+    def _reload_config_result(self) -> ReloadResult:
+        phase = ReloadPhase.VALIDATING
+        rollback_failures: list[str] = []
         try:
             with self._config_reload_lock:
                 old_config = self.config
                 if not Path(self.config_file).exists():
-                    return (False, "Config file not found")
+                    return ReloadResult(ReloadPhase.REJECTED, "Config file not found")
                 new_config, new_local_root = self._read_config_snapshot()
                 uninterpolatable = self._validate_config_snapshot(new_config)
                 if uninterpolatable:
@@ -588,16 +594,16 @@ class MeshCoreBot(ServiceSupervisorMixin, RadioLinkMixin, RadioOfflineBreaker, D
                         for key in old_radio_settings
                         if old_radio_settings[key] != new_radio_settings[key]
                     ]
-                    return (
-                        False,
+                    return ReloadResult(
+                        ReloadPhase.REJECTED,
                         "Radio settings changed. Restart required. Changes: "
                         + ", ".join(changed_settings),
                     )
 
                 restart_changes = self._restart_only_config_changes(old_config, new_config)
                 if restart_changes:
-                    return (
-                        False,
+                    return ReloadResult(
+                        ReloadPhase.REJECTED,
                         "Startup-only or cached service settings changed. Restart required: "
                         + ", ".join(restart_changes),
                     )
@@ -661,7 +667,7 @@ class MeshCoreBot(ServiceSupervisorMixin, RadioLinkMixin, RadioOfflineBreaker, D
                 old_command_config_state = self._command_config_state(self.command_manager)
                 old_max_channels = self.channel_manager.max_channels
 
-                scheduler_apply_started = False
+                phase = ReloadPhase.APPLYING
                 try:
                     # Atomic complete-snapshot publication.  Component reference
                     # swaps follow under the single-writer lock and are all
@@ -700,41 +706,51 @@ class MeshCoreBot(ServiceSupervisorMixin, RadioLinkMixin, RadioOfflineBreaker, D
                         self.region_warning_monitor.reload_config()
 
                     if hasattr(self, 'scheduler'):
-                        scheduler_apply_started = True
+                        phase = ReloadPhase.REBUILDING_JOBS
                         self.scheduler.setup_scheduled_messages()
                         self.logger.info("Scheduler config reloaded")
                 except (Exception, SystemExit):
-                    for name, value in old_state.items():
-                        setattr(self, name, value)
-                    self._apply_command_config_state(self.command_manager, old_command_config_state)
-                    self.channel_manager.max_channels = old_max_channels
-                    set_config(old_config)
-                    if getattr(self, 'region_warning_monitor', None):
-                        self.region_warning_monitor.reload_config()
-                    # setup_scheduled_messages may have stopped the previous
-                    # APScheduler before failing. Rebuild it against old config.
-                    if scheduler_apply_started and hasattr(self, 'scheduler'):
+                    # Restore independently so one broken component cannot
+                    # prevent the scheduler from recovering its old jobs.
+                    def restore(component, action, *args):
                         try:
-                            self.scheduler.setup_scheduled_messages()
-                        except Exception as rollback_error:
-                            self.logger.error(
-                                "Scheduler rollback failed: %s", rollback_error
-                            )
+                            action(*args)
+                        except (Exception, SystemExit):
+                            rollback_failures.append(component)
+                            self.logger.exception("%s rollback failed", component)
+
+                    for name, value in old_state.items():
+                        restore(name, setattr, self, name, value)
+                    restore("commands", self._apply_command_config_state,
+                            self.command_manager, old_command_config_state)
+                    restore("channels", setattr, self.channel_manager, "max_channels", old_max_channels)
+                    restore("global config", set_config, old_config)
+                    if getattr(self, 'region_warning_monitor', None):
+                        restore("region monitor", self.region_warning_monitor.reload_config)
+                    if phase is ReloadPhase.REBUILDING_JOBS:
+                        restore("scheduler", self.scheduler.setup_scheduled_messages)
                     raise
 
                 self.logger.info("Configuration reloaded successfully")
-                return (
-                    True,
+                return ReloadResult(
+                    ReloadPhase.COMMITTED,
                     "Configuration reloaded successfully. Active service plugin and "
                     "process settings remain startup-only and require restart.",
                 )
 
         except (Exception, SystemExit) as e:
             error_msg = f"Error reloading configuration: {e}"
+            if phase is ReloadPhase.VALIDATING:
+                phase = ReloadPhase.REJECTED
+            elif rollback_failures:
+                phase = ReloadPhase.ROLLBACK_INCOMPLETE
+                error_msg += ". Rollback incomplete for " + ", ".join(rollback_failures) + ". Restart required."
+            else:
+                phase = ReloadPhase.ROLLED_BACK
             self.logger.error(error_msg)
             import traceback
             self.logger.error(traceback.format_exc())
-            return (False, error_msg)
+            return ReloadResult(phase, error_msg)
 
     def create_default_config(self) -> None:
         """Create default configuration file.
@@ -1212,6 +1228,8 @@ class MeshCoreBot(ServiceSupervisorMixin, RadioLinkMixin, RadioOfflineBreaker, D
             # Stop feed manager
             if self.feed_manager:
                 await self.feed_manager.stop()
+
+            await self._cancel_service_restarts()
 
             # Stop all loaded services
             for service_name, service_instance in self.services.items():
