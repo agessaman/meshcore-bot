@@ -689,6 +689,29 @@ async def test_accepted_but_uncommitted_delivery_warns_and_observes_cooldown(fm_
         assert "Retry may duplicate" in conn.execute("SELECT error_message FROM feed_errors").fetchone()[0]
 
 
+async def test_accepted_delivery_for_a_vanished_row_warns(fm_with_db):
+    fm = fm_with_db
+    db = fm.bot.db_manager
+    _seed_feed_subscription(db)
+    with db.connection() as conn:
+        conn.execute("""INSERT INTO feed_message_queue (feed_id, channel_name, message, item_id)
+                        VALUES (1, 'general', 'post', 'a')""")
+        conn.commit()
+
+    async def send_while_row_is_deleted(*_args):
+        # The subscription is deleted mid-send and its queue row cascades away.
+        with db.connection() as conn:
+            conn.execute("DELETE FROM feed_message_queue")
+            conn.commit()
+        return True
+
+    fm.bot.command_manager.send_channel_message = AsyncMock(side_effect=send_while_row_is_deleted)
+    fm.logger = MagicMock()
+    await fm.process_message_queue()
+    warnings = [call.args[0] for call in fm.logger.warning.call_args_list]
+    assert any("no longer queued" in w for w in warnings)
+
+
 @pytest.mark.parametrize("cooling", [True, False])
 async def test_priority_backlog_cannot_hide_another_due_feed(fm_with_db, cooling):
     fm = fm_with_db

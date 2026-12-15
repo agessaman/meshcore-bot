@@ -897,6 +897,13 @@ class FeedManager:
                 try:
                     if self._complete_delivery(msg):
                         self.logger.debug(f"Sent queued feed message to {channel_name}: {item_title[:50]}")
+                    else:
+                        # The row went away mid-send, usually because the feed was
+                        # deleted and its queue cascaded. Nothing left to mark sent.
+                        self.logger.warning(
+                            f"Feed message {msg['id']} accepted but no longer queued; "
+                            "it was not recorded as sent"
+                        )
                 except Exception as e:
                     warning = f"Feed message {msg['id']} accepted but completion failed. Retry may duplicate it: {e}"
                     self.logger.error(warning)

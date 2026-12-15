@@ -201,7 +201,12 @@ async def test_send_claim_is_terminal_even_without_acceptance(mock_logger, resul
     send.assert_awaited_once()
 
 
-async def test_superseded_fetch_cannot_cancel_current_retry(mock_logger):
+@pytest.mark.parametrize(
+    "fetched",
+    [ForecastFetchResult("Clear"), ForecastFetchResult("services.weather_service.error_fetching")],
+    ids=["success", "permanent-failure"],
+)
+async def test_superseded_fetch_cannot_cancel_current_retry(mock_logger, fetched):
     service = _build_service(mock_logger)
     service._forecast_scheduler = Mock()
     cycle = service._begin_forecast_cycle()
@@ -211,7 +216,7 @@ async def test_superseded_fetch_cannot_cancel_current_retry(mock_logger):
         current = service._begin_forecast_cycle()
         service._schedule_forecast_retry(*current, 0)
         service._forecast_scheduler.reset_mock()
-        return ForecastFetchResult("Clear")
+        return fetched
 
     service._get_weather_forecast_result = fetch
     assert not await service._send_daily_forecast_async(*cycle)
