@@ -9,6 +9,8 @@ from unittest.mock import AsyncMock, MagicMock, Mock, patch
 import pytest
 
 from modules.command_manager import CommandManager, InternetStatusCache
+from modules.commands.reload_command import ReloadCommand
+from modules.commands.status_command import StatusCommand
 from modules.models import (
     CHANNEL_FRAME_TEXT_LIMIT,
     CHANNEL_REGIONAL_FLOOD_SCOPE_BODY_OVERHEAD,
@@ -72,6 +74,37 @@ def make_manager(bot, commands=None):
         mock_loader.load_all_plugins = Mock(return_value=commands or {})
         mock_loader_class.return_value = mock_loader
         return CommandManager(bot)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("key, expected", [("a", "errors.cooldown"), ("b", "errors.access_denied")])
+async def test_admin_command_on_cooldown(cm_bot, key, expected):
+    cm_bot.config["Admin_ACL"] = {"admin_pubkeys": "a" * 64}
+    command = ReloadCommand(cm_bot)
+    manager = make_manager(cm_bot, commands={"reload": command})
+    manager.send_response = AsyncMock()
+    message = mock_message(content="reload", is_dm=True, sender_pubkey=key * 64)
+    command.record_execution(message.sender_id)
+
+    await manager.execute_commands(message)
+
+    manager.send_response.assert_awaited_once()
+    assert manager.send_response.await_args.args[1].startswith(expected)
+
+
+@pytest.mark.asyncio
+async def test_disabled_admin_command_silently_falls_through(cm_bot):
+    cm_bot.config["Admin_ACL"] = {"admin_pubkeys": "a" * 64}
+    cm_bot.config["Status_Command"] = {"enabled": "false"}
+    command = StatusCommand(cm_bot)
+    command.execute = AsyncMock()
+    manager = make_manager(cm_bot, commands={"status": command})
+    manager.send_response = AsyncMock()
+
+    await manager.execute_commands(mock_message(content="status", is_dm=True, sender_pubkey="a" * 64))
+
+    manager.send_response.assert_not_awaited()
+    command.execute.assert_not_awaited()
 
 
 class TestLoadKeywords:

@@ -10,6 +10,10 @@ semantic versioning.
 
 - The web viewer's Real-time page has a Tape / Columns toggle ([#420](https://github.com/agessaman/meshcore-bot/issues/420)). Columns splits the same feed into Commands, Packets and Messages side by side, each scrolling on its own under a sticky header with its count and tinted in its kind's color so the columns are easy to tell apart, and stacks them on narrow screens. Rows, filters, search, pause, Kept and the packet breakdown work the same in both views, the Everything/Messages/Commands lens is hidden in Columns because the columns already split by kind, the shared 300-row cap still applies, and the choice is remembered in the browser. Tape stays the default.
 
+### Fixed
+
+- Admin commands now recognize DM senders added to the radio's contacts after startup. Admins on cooldown now see the remaining wait time instead of an access denial ([#421](https://github.com/agessaman/meshcore-bot/issues/421)).
+
 ## [1.3.0] - 2026-12-06
 
 ### Added
