@@ -740,9 +740,13 @@
     .rt-lens--message { --lens: var(--rt-lens-message); }
     .rt-lens--command { --lens: var(--rt-bot); }
 
-    .rt-lens:hover {
+    /* Bootstrap's .btn-check + .btn:hover outranks .rt-lens:hover and swaps in
+       its default button colors, which vanish on the dark background. */
+    .rt-lens:hover,
+    .btn-check + .rt-lens:hover {
         color: color-mix(in oklch, var(--lens) 82%, var(--rt-type-mix));
         background-color: color-mix(in srgb, var(--lens) 12%, transparent);
+        border-color: color-mix(in srgb, var(--lens) 55%, transparent);
     }
 
     .btn-check:checked + .rt-lens {
