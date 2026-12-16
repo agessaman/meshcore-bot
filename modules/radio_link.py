@@ -91,6 +91,7 @@ class RadioLinkMixin:
     _shutdown_event: Any
     _tcp_probe_fail_count: Any
     _recovery_phase = RecoveryPhase.IDLE
+    _transport_reconnect_task: asyncio.Task[None] | None = None
     _transport_reconnect_lock: Any
     channel_manager: Any
     config: Any
@@ -249,36 +250,46 @@ class RadioLinkMixin:
         self._update_radio_connected_metadata(False)
         reconnect = self._run_transport_reconnect(scheduled_for)
         try:
-            asyncio.create_task(reconnect)
+            task = asyncio.create_task(reconnect)
         except BaseException:
             reconnect.close()
             self._recovery_phase = RecoveryPhase.IDLE
             raise
 
+        self._transport_reconnect_task = task
+        task.add_done_callback(self._release_transport_reconnect)
+
+    def _release_transport_reconnect(self, task: asyncio.Task[None]) -> None:
+        # Cancellation can happen before the coroutine starts.
+        if self._transport_reconnect_task is task:
+            self._transport_reconnect_task = None
+            self._recovery_phase = RecoveryPhase.IDLE
+        if not task.cancelled():
+            error = task.exception()
+            if error is not None:
+                self.logger.error("Transport reconnect failed: %s", error, exc_info=error)
+
     async def _run_transport_reconnect(self, scheduled_for: Any = None) -> None:
-        """Run reconnect with the relink lock; clear in-progress flag when done.
+        """Run reconnect with the relink lock.
 
         ``scheduled_for`` is the MeshCore instance that dropped. If a manual
         relink has since installed a different, connected instance, this
         returns without tearing that link down.
         """
-        try:
-            async with self._relink_guard():
+        async with self._relink_guard():
+            if self._recovery_interrupted():
+                return
+            if self._replaced_since_scheduled(scheduled_for):
+                self.logger.info(
+                    "Skipping transport reconnect; the link it was scheduled for "
+                    "has been replaced"
+                )
+                return
+            if not await self._attempt_reconnect():
                 if self._recovery_interrupted():
                     return
-                if self._replaced_since_scheduled(scheduled_for):
-                    self.logger.info(
-                        "Skipping transport reconnect; the link it was scheduled for "
-                        "has been replaced"
-                    )
-                    return
-                if not await self._attempt_reconnect():
-                    if self._recovery_interrupted():
-                        return
-                    self.logger.error("Could not reconnect, shutting down")
-                    self.connected = False
-        finally:
-            self._recovery_phase = RecoveryPhase.IDLE
+                self.logger.error("Could not reconnect, shutting down")
+                self.connected = False
 
     def _replaced_since_scheduled(self, scheduled_for: Any) -> bool:
         """True when ``self.meshcore`` is a newer connection than ``scheduled_for``."""

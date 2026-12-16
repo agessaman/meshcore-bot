@@ -723,6 +723,70 @@ class TestTransportReconnect:
         mock_meta.assert_called_once_with(False)
         mock_create_task.assert_called_once()
 
+    async def test_cancel_before_start_allows_another_reconnect(self, tmp_path):
+        bot = self._make_bot(tmp_path)
+        bot._attempt_reconnect = AsyncMock(return_value=True)
+        await bot._schedule_transport_reconnect("tcp_disconnect")
+        task = bot._transport_reconnect_task
+        assert task is not None
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+        bot._attempt_reconnect.assert_not_awaited()
+        assert bot._recovery_phase is RecoveryPhase.IDLE
+        assert bot._transport_reconnect_task is None
+
+        await bot._schedule_transport_reconnect("tcp_disconnect")
+        retry = bot._transport_reconnect_task
+        assert retry is not None and retry is not task
+        await retry
+        bot._attempt_reconnect.assert_awaited_once()
+        assert bot._transport_reconnect_task is None
+        assert bot._recovery_phase is RecoveryPhase.IDLE
+
+    async def test_reconnect_failure_is_retrieved_and_logged(self, tmp_path):
+        bot = self._make_bot(tmp_path)
+        failure = RuntimeError("connection failed")
+        bot._attempt_reconnect = AsyncMock(side_effect=failure)
+        await bot._schedule_transport_reconnect("tcp_disconnect")
+        task = bot._transport_reconnect_task
+        assert task is not None
+        with patch.object(bot.logger, "error") as error:
+            await asyncio.wait({task})
+        error.assert_called_once_with("Transport reconnect failed: %s", failure, exc_info=failure)
+        assert bot._transport_reconnect_task is None
+        assert bot._recovery_phase is RecoveryPhase.IDLE
+
+    async def test_old_reconnect_callback_preserves_new_reconnect(self, tmp_path):
+        bot = self._make_bot(tmp_path)
+        bot._attempt_reconnect = AsyncMock(return_value=True)
+        await bot._schedule_transport_reconnect("tcp_disconnect")
+        old = bot._transport_reconnect_task
+        assert old is not None
+        await old
+
+        await bot._schedule_transport_reconnect("tcp_disconnect")
+        current = bot._transport_reconnect_task
+        assert current is not None
+        bot._release_transport_reconnect(old)
+        assert bot._transport_reconnect_task is current
+        assert bot._recovery_phase is RecoveryPhase.QUEUED
+        await current
+
+    async def test_bot_holds_running_reconnect_task(self, tmp_path):
+        bot = self._make_bot(tmp_path)
+
+        async def attempt():
+            assert bot._transport_reconnect_task is asyncio.current_task()
+            return True
+
+        bot._attempt_reconnect = attempt
+        await bot._schedule_transport_reconnect("tcp_disconnect")
+        task = bot._transport_reconnect_task
+        assert task is not None and not task.done()
+        await task
+        assert bot._transport_reconnect_task is None
+
     async def test_stop_during_stale_disconnect_prevents_reopening(self, tmp_path):
         bot = self._make_bot(tmp_path)
         bot.meshcore = MagicMock()
@@ -751,15 +815,17 @@ class TestTransportReconnect:
         assert bot._recovery_phase is RecoveryPhase.IDLE
         assert not bot.keep_running
 
-    def test_run_transport_reconnect_clears_in_progress_on_failure(self, tmp_path):
+    async def test_run_transport_reconnect_clears_in_progress_on_failure(self, tmp_path):
         bot = self._make_bot(tmp_path)
-        bot._recovery_phase = RecoveryPhase.QUEUED
 
         async def fake_attempt():
             return False
 
         bot._attempt_reconnect = fake_attempt
-        asyncio.run(bot._run_transport_reconnect())
+        await bot._schedule_transport_reconnect("tcp_disconnect")
+        task = bot._transport_reconnect_task
+        assert task is not None
+        await task
         assert bot._transport_reconnect_in_progress is False
         assert bot.connected is False
 
@@ -817,12 +883,10 @@ class TestTransportReconnect:
         running_svc.on_transport_reconnected.assert_awaited_once()
         stopped_svc.on_transport_reconnected.assert_not_awaited()
 
-    def test_keep_running_through_transport_reconnect(self, tmp_path):
+    async def test_keep_running_through_transport_reconnect(self, tmp_path):
         """A reconnect clears connected; the main loop and scheduler must not treat that as a stop."""
         bot = self._make_bot(tmp_path, connection_type="tcp")
         bot.meshcore = None
-        # _schedule_transport_reconnect sets this before handing off to the task
-        bot._recovery_phase = RecoveryPhase.QUEUED
         seen_during_connect = []
 
         async def fake_connect():
@@ -831,22 +895,27 @@ class TestTransportReconnect:
             return True
 
         bot.connect = fake_connect
-        asyncio.run(bot._run_transport_reconnect())
+        await bot._schedule_transport_reconnect("tcp_disconnect")
+        task = bot._transport_reconnect_task
+        assert task is not None
+        await task
 
         assert seen_during_connect == [(False, True)]
         assert bot._transport_reconnect_in_progress is False
         assert bot.keep_running is True
 
-    def test_keep_running_false_after_reconnect_gives_up(self, tmp_path):
+    async def test_keep_running_false_after_reconnect_gives_up(self, tmp_path):
         bot = self._make_bot(tmp_path)
-        bot._recovery_phase = RecoveryPhase.QUEUED
 
         async def fake_attempt():
             bot.connected = False
             return False
 
         bot._attempt_reconnect = fake_attempt
-        asyncio.run(bot._run_transport_reconnect())
+        await bot._schedule_transport_reconnect("tcp_disconnect")
+        task = bot._transport_reconnect_task
+        assert task is not None
+        await task
         assert bot.keep_running is False
 
     def test_keep_running_false_on_shutdown_mid_reconnect(self, tmp_path):
