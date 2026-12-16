@@ -20,6 +20,13 @@ from modules.database_restore import (
 from modules.db_migrations import MigrationRunner
 
 
+@pytest.fixture(autouse=True)
+def _restore_logs_reach_caplog(monkeypatch: pytest.MonkeyPatch) -> None:
+    # Bot setup elsewhere in the suite stops "MeshCoreBot" propagating to the
+    # root logger, where caplog listens.
+    monkeypatch.setattr(logging.getLogger("MeshCoreBot"), "propagate", True)
+
+
 def _create_meshcore_database(path: Path, marker: str) -> None:
     with sqlite3.connect(path) as conn:
         MigrationRunner(conn, logging.getLogger(__name__)).run()
