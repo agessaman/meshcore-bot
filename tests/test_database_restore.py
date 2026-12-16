@@ -56,6 +56,7 @@ def test_stage_does_not_replace_live_database(tmp_path: Path) -> None:
 
 def test_apply_pending_restore_creates_recovery_and_clears_sidecars(
     tmp_path: Path,
+    caplog: pytest.LogCaptureFixture,
 ) -> None:
     active = tmp_path / "active.db"
     backup = tmp_path / "backup.db"
@@ -65,12 +66,23 @@ def test_apply_pending_restore_creates_recovery_and_clears_sidecars(
     Path(f"{active}-wal").write_bytes(b"stale")
     Path(f"{active}-shm").write_bytes(b"stale")
 
-    result = apply_pending_database_restore(active)
+    with caplog.at_level(logging.INFO, logger=database_restore_module.logger.name):
+        result = apply_pending_database_restore(active)
 
     assert result is not None
     assert result.database_path == active.resolve()
     assert result.recovery_backup_path is not None
     assert result.recovery_backup_path.exists()
+    phases = [
+        f"Found pending restore {pending}",
+        f"Validated pending restore {pending}",
+        f"Recovery copy written at {result.recovery_backup_path}",
+        f"Replaced database {active.resolve()} and removed pending file {pending}",
+        f"Verified restored database {active.resolve()}",
+    ]
+    messages = iter(record.message for record in caplog.records if record.levelno == logging.INFO)
+    for phase in phases:
+        assert any(phase in message for message in messages), phase
     assert _marker(result.recovery_backup_path) == "active"
     assert _marker(active) == "backup"
     assert not pending.exists()
@@ -82,15 +94,41 @@ def test_apply_pending_restore_creates_recovery_and_clears_sidecars(
 def test_invalid_pending_restore_never_changes_active_database(
     tmp_path: Path,
     contents: bytes,
+    caplog: pytest.LogCaptureFixture,
 ) -> None:
     active = tmp_path / "active.db"
     _create_meshcore_database(active, "active")
     pending_restore_path(active).write_bytes(contents)
 
-    with pytest.raises(DatabaseRestoreError):
+    with pytest.raises(DatabaseRestoreError) as error:
         apply_pending_database_restore(active)
 
+    assert f"Invalid pending restore left at {pending_restore_path(active)}" in caplog.text
+    assert str(error.value) in caplog.text
+    assert pending_restore_path(active).read_bytes() == contents
+
     assert _marker(active) == "active"
+
+
+def test_startup_reports_invalid_restore_to_stderr_without_logging(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    monkeypatch.setattr(database_restore_module, "logger", logging.Logger("startup"))
+    config = tmp_path / "config.ini"
+    config.write_text("[Bot]\ndb_path = bot.db\n", encoding="utf-8")
+    active = (tmp_path / "bot.db").resolve()
+    backup = tmp_path / "backup.db"
+    _create_meshcore_database(backup, "backup")
+    pending = stage_database_restore(backup, active)
+    pending.write_bytes(b"broken")
+
+    with pytest.raises(DatabaseRestoreError):
+        apply_pending_restores_from_config(config)
+
+    stderr = capsys.readouterr().err
+    assert f"Staged restore at {pending}" in stderr
+    assert f"Invalid pending restore left at {pending}" in stderr
+    assert f"Database {active} unchanged" in stderr
 
 
 def test_foreign_sqlite_database_is_rejected(tmp_path: Path) -> None:
@@ -155,8 +193,11 @@ def test_restore_size_limit_is_enforced_before_staging(tmp_path: Path) -> None:
     assert _marker(active) == "active"
 
 
-def test_post_replace_failure_automatically_rolls_back(
+@pytest.mark.parametrize("rollback_fails", [False, True])
+def test_post_replace_failure_reports_rollback(
     tmp_path: Path,
+    caplog: pytest.LogCaptureFixture,
+    rollback_fails: bool,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     active = tmp_path / "active.db"
@@ -181,10 +222,26 @@ def test_post_replace_failure_automatically_rolls_back(
         fail_first_post_replace_validation,
     )
 
-    with pytest.raises(DatabaseRestoreError, match="candidate was re-queued"):
+    if rollback_fails:
+
+        def fail_rollback(recovery: Path, database: Path) -> None:
+            raise OSError("simulated rollback failure")
+
+        monkeypatch.setattr(database_restore_module, "_rollback_from_recovery", fail_rollback)
+
+    expected = "automatic recovery also failed" if rollback_fails else "candidate was re-queued"
+    with pytest.raises(DatabaseRestoreError, match=expected):
         apply_pending_database_restore(active)
 
-    assert _marker(active) == "active"
+    (recovery,) = active.resolve().parent.glob("active.pre-restore-*.db")
+    assert _marker(recovery) == "active"
+    assert "simulated post-replace validation failure" in caplog.text
+    if rollback_fails:
+        assert "simulated rollback failure" in caplog.text
+        assert f"copy {recovery} over {active.resolve()}" in caplog.text
+    else:
+        assert f"Original database {active.resolve()} restored from {recovery}" in caplog.text
+        assert _marker(active) == "active"
     assert _marker(pending_restore_path(active)) == "backup"
 
 
