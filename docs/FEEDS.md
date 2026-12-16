@@ -378,8 +378,17 @@ The sort function supports:
 Messages are queued and sent at configured intervals to prevent rate limiting:
 
 - `message_send_interval_seconds` - Time between sending messages from the same feed (default: 2.0 seconds)
-- Messages are automatically queued and processed in order
-- Each feed maintains its own send interval
+- Each batch contains up to 100 messages. Feeds still waiting for their send interval are skipped.
+- Each ready feed gets one turn before any feed gets a second turn. Within each round, higher priority goes first, then the oldest queued message.
+- A successful send starts that feed’s cooldown immediately. The bot checks the interval again before sending another message from the same batch.
+
+## Delivery Guarantee
+
+Feed delivery is at least once. If the radio declines a message or the send fails, the bot keeps the message queued and waits at least 30 seconds before trying that feed again. Longer feed intervals still apply. Failed sends are never silently dropped.
+
+Retries resume after the last accepted chunk while the message and split stay unchanged, but a restart loses that progress and sends the message from the beginning.
+
+Once the radio accepts a message, the bot retries any failed database write without sending the message again. If the bot crashes after acceptance but before the database commit, that item may be sent again on restart.
 
 ## Deduplication
 

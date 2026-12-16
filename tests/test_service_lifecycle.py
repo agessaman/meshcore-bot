@@ -163,7 +163,7 @@ def test_restart_due_skips_disabled_healthy_and_in_progress_services(tmp_path):
     healthy = _Recovers()
     healthy._running = True
     assert bot._service_restart_due("c", healthy, 0.0, 300) is False
-    bot._service_restarting.add("a")
+    bot._service_restarting["a"] = MagicMock()
     assert bot._service_restart_due("a", unhealthy, 0.0, 300) is False
 
 
@@ -294,3 +294,35 @@ def test_darc_mowas_is_not_running_when_its_port_is_taken():
         assert service.is_healthy() is False
     finally:
         holder.close()
+
+
+async def test_restart_reserved_before_next_tick_and_drained_on_stop(tmp_path):
+    bot = _core_bot(tmp_path)
+    service = _Declining()
+    bot.services = {"bridge": service}
+    bot._restart_unhealthy_services(1, 300)
+    task = bot._service_restarting["bridge"]
+    bot._restart_unhealthy_services(2, 300)
+    assert bot._service_restarting["bridge"] is task
+    bot._shutdown_event.set()
+    await bot._cancel_service_restarts()
+    assert not bot._service_restarting
+    assert not bot._service_restart_due("bridge", service, 999, 300)
+    assert service.starts == 0
+
+
+async def test_replacement_during_stop_prevents_obsolete_start(tmp_path):
+    bot = _core_bot(tmp_path)
+    replacement = _Declining()
+
+    class Replaced(_Declining):
+        async def stop(self):
+            bot.services["bridge"] = replacement
+
+    old = Replaced()
+    bot.services = {"bridge": old}
+    bot._restart_unhealthy_services(1, 300)
+    await bot._service_restarting["bridge"]
+    assert old.starts == 0
+    assert "bridge" not in bot._service_restart_failures
+    assert bot._service_restart_due("bridge", replacement, 2, 300)

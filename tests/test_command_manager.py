@@ -8,7 +8,9 @@ from unittest.mock import AsyncMock, MagicMock, Mock, patch
 
 import pytest
 
-from modules.command_manager import CommandManager, InternetStatusCache
+from modules.command_manager import ChannelSendOutcome, CommandManager, InternetStatusCache
+from modules.commands.reload_command import ReloadCommand
+from modules.commands.status_command import StatusCommand
 from modules.models import (
     CHANNEL_FRAME_TEXT_LIMIT,
     CHANNEL_REGIONAL_FLOOD_SCOPE_BODY_OVERHEAD,
@@ -72,6 +74,52 @@ def make_manager(bot, commands=None):
         mock_loader.load_all_plugins = Mock(return_value=commands or {})
         mock_loader_class.return_value = mock_loader
         return CommandManager(bot)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("key, expected", [("a", "errors.cooldown"), ("b", "errors.access_denied")])
+async def test_admin_command_on_cooldown(cm_bot, key, expected):
+    cm_bot.config["Admin_ACL"] = {"admin_pubkeys": "a" * 64}
+    command = ReloadCommand(cm_bot)
+    manager = make_manager(cm_bot, commands={"reload": command})
+    manager.send_response = AsyncMock()
+    message = mock_message(content="reload", is_dm=True, sender_pubkey=key * 64)
+    command.record_execution(message.sender_id)
+
+    await manager.execute_commands(message)
+
+    manager.send_response.assert_awaited_once()
+    assert manager.send_response.await_args.args[1].startswith(expected)
+
+
+@pytest.mark.asyncio
+async def test_admin_denial_checks_acl_once(cm_bot):
+    cm_bot.config["Admin_ACL"] = {"admin_pubkeys": "a" * 64}
+    command = ReloadCommand(cm_bot)
+    manager = make_manager(cm_bot, commands={"reload": command})
+    manager.send_response = AsyncMock()
+    message = mock_message(content="reload", is_dm=True, sender_pubkey="b" * 64)
+
+    with patch.object(command, "_check_admin_access", wraps=command._check_admin_access) as check:
+        await manager.execute_commands(message)
+
+    check.assert_called_once_with(message)
+    assert manager.send_response.await_args.args[1].startswith("errors.access_denied")
+
+
+@pytest.mark.asyncio
+async def test_disabled_admin_command_silently_falls_through(cm_bot):
+    cm_bot.config["Admin_ACL"] = {"admin_pubkeys": "a" * 64}
+    cm_bot.config["Status_Command"] = {"enabled": "false"}
+    command = StatusCommand(cm_bot)
+    command.execute = AsyncMock()
+    manager = make_manager(cm_bot, commands={"status": command})
+    manager.send_response = AsyncMock()
+
+    await manager.execute_commands(mock_message(content="status", is_dm=True, sender_pubkey="a" * 64))
+
+    manager.send_response.assert_not_awaited()
+    command.execute.assert_not_awaited()
 
 
 class TestLoadKeywords:
@@ -988,6 +1036,9 @@ class TestSendChannelMessageRetry:
         assert result is True
         assert cm_bot.meshcore.commands.send_chan_msg.call_count == 3
         assert mock_sleep.call_count == 2
+        cm_bot.rate_limiter.record_send.assert_called_once_with()
+        cm_bot.bot_tx_rate_limiter.record_tx.assert_called_once_with()
+        cm_bot.channel_rate_limiter.record_send.assert_called_once_with("testing")
         mock_sleep.assert_called_with(2)
 
     @pytest.mark.asyncio
@@ -1376,6 +1427,171 @@ class TestSendChannelMessageLengthGuard:
         cm_bot.bot_tx_rate_limiter.wait_for_tx = AsyncMock(return_value=None)
         cm_bot.channel_sent_listeners = []
         return cm_bot.meshcore.commands.send_chan_msg
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        "size, failure, accepted, attempts",
+        [
+            (1, None, 1, 1),
+            (1, 0, 0, 1),
+            (400, 0, 0, 1),
+            (400, 1, 1, 2),
+            (400, "exception", 1, 2),
+            (400, None, 3, 3),
+        ],
+    )
+    async def test_boolean_send_and_accounting(self, cm_bot, size, failure, accepted, attempts):
+        from meshcore import EventType
+
+        send = self._wire_radio(cm_bot)
+        manager = make_manager(cm_bot)
+        cm_bot.per_user_rate_limit_enabled = True
+        if failure == "exception":
+            send.side_effect = [send.return_value, RuntimeError("radio disconnected")]
+        elif failure is not None:
+            send.side_effect = [send.return_value] * failure + [Mock(type=EventType.ERROR, payload={})]
+
+        with patch("modules.command_manager.asyncio.sleep", new=AsyncMock()):
+            result = await manager.send_channel_message("general", "a" * size, rate_limit_key="alice")
+
+        assert result is (failure is None)
+        assert send.await_count == attempts
+        assert cm_bot.rate_limiter.record_send.call_count == accepted
+        assert cm_bot.bot_tx_rate_limiter.record_tx.call_count == accepted
+        assert cm_bot.channel_rate_limiter.record_send.call_count == accepted
+        assert cm_bot.per_user_rate_limiter.record_send.call_count == min(accepted, 1)
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("failure", ["first", "second", "exception"])
+    async def test_resume_numbered_chunks(self, cm_bot, failure):
+        from meshcore import EventType
+
+        send = self._wire_radio(cm_bot)
+        manager = make_manager(cm_bot)
+        cm_bot.per_user_rate_limit_enabled = True
+        content = "é" * 200
+        budget = manager.channel_body_budget(channel="general")
+        chunks = manager.split_text_into_numbered_utf8_chunks(content, budget)
+        assert len(chunks) == 3
+        accepted = 0 if failure == "first" else 1
+        error = RuntimeError("radio disconnected") if failure == "exception" else Mock(type=EventType.ERROR, payload={})
+        send.side_effect = [send.return_value] * accepted + [error]
+
+        with patch("modules.command_manager.asyncio.sleep", new=AsyncMock()) as sleep:
+            outcome = await manager.send_channel_message_outcome("general", content, rate_limit_key="alice")
+            assert outcome == ChannelSendOutcome(accepted, 3)
+            assert not outcome.ok
+            assert outcome.partial is (accepted == 1)
+            assert [c.args[1] for c in send.await_args_list] == chunks[:accepted + 1]
+
+            send.reset_mock(side_effect=True)
+            sleep.reset_mock()
+            if accepted:
+                cm_bot.channel_rate_limiter.can_send.return_value = False
+                cm_bot.rate_limiter.can_send.return_value = False
+            resumed = await manager.send_channel_message_outcome(
+                "general", content, rate_limit_key="alice", start_chunk=outcome.accepted_chunks
+            )
+            assert resumed == ChannelSendOutcome(3, 3)
+            assert resumed.ok and not resumed.partial
+            assert [c.args[1] for c in send.await_args_list] == chunks[accepted:]
+            assert sleep.await_count == 2
+
+        assert cm_bot.rate_limiter.record_send.call_count == 3
+        assert cm_bot.bot_tx_rate_limiter.record_tx.call_count == 3
+        assert cm_bot.channel_rate_limiter.record_send.call_count == 3
+        cm_bot.per_user_rate_limiter.record_send.assert_called_once_with("alice")
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("start_chunk", [0, 1])
+    async def test_zombie_radio_preserves_progress(self, cm_bot, start_chunk):
+        send = self._wire_radio(cm_bot)
+        manager = make_manager(cm_bot)
+        cm_bot.is_radio_zombie = True
+
+        with patch("modules.command_manager.asyncio.sleep", new=AsyncMock()):
+            outcome = await manager.send_channel_message_outcome("general", "a" * 400, start_chunk=start_chunk)
+
+        assert outcome == ChannelSendOutcome(start_chunk, 3)
+        send.assert_not_awaited()
+        cm_bot.logger.warning.assert_any_call(
+            "send_channel_message suppressed — radio is in zombie state; power cycle required"
+        )
+
+    @pytest.mark.asyncio
+    async def test_missing_channel_returns_no_progress(self, cm_bot):
+        send = self._wire_radio(cm_bot)
+        manager = make_manager(cm_bot)
+        cm_bot.channel_manager.get_channel_number.return_value = None
+
+        assert await manager.send_channel_message_outcome("missing", "hello") == ChannelSendOutcome(0, 1)
+        send.assert_not_awaited()
+        manager.logger.error.assert_any_call("Channel 'missing' not found. Cannot send message.")
+
+    @pytest.mark.asyncio
+    async def test_split_link_warning_identifies_the_link(self, cm_bot):
+        send = self._wire_radio(cm_bot)
+        manager = make_manager(cm_bot)
+        budget = manager.channel_body_budget(channel="general")
+        link = "https://example.org/" + "a" * budget
+
+        with patch("modules.command_manager.asyncio.sleep", new=AsyncMock()):
+            outcome = await manager.send_channel_message_outcome("general", link)
+
+        assert outcome == ChannelSendOutcome(2, 2)
+        assert send.await_count == 2
+        manager.logger.warning.assert_any_call(
+            "Link too long for one %d-byte message and had to be cut, so it "
+            "will not be clickable: %s — shorten links before sending",
+            budget,
+            link,
+        )
+
+    @pytest.mark.asyncio
+    async def test_outcome_at_byte_boundary(self, cm_bot):
+        send = self._wire_radio(cm_bot)
+        manager = make_manager(cm_bot)
+        budget = manager.channel_body_budget(channel="general")
+        body = "é" + "a" * (budget - 2)
+        send.side_effect = [None, send.return_value]
+        assert await manager.send_channel_message_outcome("general", body) == ChannelSendOutcome(0, 1)
+        with patch.object(manager.logger, "warning") as warning:
+            assert await manager.send_channel_message_outcome("general", body) == ChannelSendOutcome(1, 1)
+        warning.assert_not_called()
+        assert await manager.send_channel_message_outcome("general", body, start_chunk=1) == ChannelSendOutcome(1, 1)
+        for invalid in (-1, 2):
+            with pytest.raises(ValueError):
+                await manager.send_channel_message_outcome("general", body, start_chunk=invalid)
+        assert [c.args[1] for c in send.await_args_list] == [body, body]
+        send.reset_mock(side_effect=True)
+        with patch("modules.command_manager.asyncio.sleep", new=AsyncMock()):
+            assert await manager.send_channel_message_outcome("general", body + "!") == ChannelSendOutcome(2, 2)
+        assert send.await_count == 2
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("start_chunk", [0, 1])
+    async def test_offline_trial_retains_partial_progress(self, cm_bot, start_chunk):
+        send = self._wire_radio(cm_bot)
+        manager = make_manager(cm_bot)
+        cm_bot.is_radio_offline = True
+        cm_bot._admit_measured_send.return_value = (True, 7)
+        send.side_effect = [send.return_value, None]
+
+        async def trial(token, callback):
+            assert token == 7
+            with patch.object(cm_bot, "is_radio_offline", False):
+                assert await callback() is False
+            return False
+
+        cm_bot._send_as_offline_trial = trial
+        with patch("modules.command_manager.asyncio.sleep", new=AsyncMock()):
+            outcome = await manager.send_channel_message_outcome("general", "a" * 400, start_chunk=start_chunk)
+        assert outcome == ChannelSendOutcome(start_chunk + 1, 3)
+        cm_bot._admit_measured_send.return_value = (False, 0)
+        assert await manager.send_channel_message_outcome(
+            "general", "a" * 400, start_chunk=outcome.accepted_chunks
+        ) == outcome
+        assert send.await_count == 2
 
     @pytest.mark.asyncio
     async def test_within_budget_sends_once_unchanged(self, cm_bot):

@@ -9,13 +9,14 @@ import re
 import time
 from collections import defaultdict
 from dataclasses import dataclass
-from typing import Literal, Optional
+from typing import Any, Literal, Optional
 
 CondensePathsMode = Literal["off", "flat", "nested"]
 
 from ..models import MeshMessage
-from ..template_reference import template_spec
-from ..utils import calculate_packet_hash, parse_path_string
+from ..response_template import format_piped_template_async
+from ..template_reference import MESSAGE_PLACEHOLDERS, template_spec
+from ..utils import calculate_packet_hash, decode_escape_sequences, parse_path_string
 from .base_command import BaseCommand
 
 _BRANCH_INTER = "\u251c"  # ├ (intermediate branch)
@@ -445,6 +446,52 @@ def _parse_condense_paths_mode(raw: object) -> CondensePathsMode:
     return "flat"
 
 
+TemplateEngine = Literal["piped", "format"]
+
+# response_format was plain str.format until it learned the piped syntax, and
+# stored templates must keep rendering exactly as they did. So the piped engine
+# is opt-in by syntax: a template takes it only when it uses something str.format
+# cannot, a ``|filter`` chain or a ``{"quoted literal"}``, and nothing that only
+# str.format understands. Everything else renders the old way.
+_PIPED_SYNTAX_RE = re.compile(r'\{\s*(?:"|[A-Za-z_]\w*\s*\|)')
+# What only str.format (and its unicode_escape decoding) reads: {{ and }} for a
+# literal brace, a format spec or conversion ({path_count:03d}, {paths!r}),
+# field access ({sender[0]}, {sender.x}), and \uXXXX-style escapes.
+_LEGACY_SYNTAX_RE = re.compile(r'\{\{|\}\}|\{\s*[A-Za-z_]\w*\s*[:!\[.]|\\[uUxN]')
+
+
+def _template_engine(template: str) -> TemplateEngine:
+    """Which engine renders a raw (undecoded) ``response_format``.
+
+    ``piped`` only for a template that uses piped syntax and no legacy syntax;
+    a template mixing the two stays on ``str.format``, which is what rendered it
+    before and which sends the default reply when it cannot.
+    """
+    if _PIPED_SYNTAX_RE.search(template) and not _LEGACY_SYNTAX_RE.search(template):
+        return "piped"
+    return "format"
+
+
+def _mixes_template_syntax(template: str) -> bool:
+    """True when a template uses both piped and legacy-only syntax."""
+    return bool(_PIPED_SYNTAX_RE.search(template) and _LEGACY_SYNTAX_RE.search(template))
+
+
+def _decode_legacy_escapes(text: str) -> str:
+    """Decode escapes the way the ``str.format`` response_format always has.
+
+    That route reads ``\\n``, ``\\t``, ``\\uXXXX`` and the rest of Python's
+    escapes. It used to encode to latin-1 strictly, which raised on any other
+    character, so one emoji left every ``\\n`` in the template literal;
+    ``backslashreplace`` turns such a character into an escape that the decode
+    step turns straight back, and leaves latin-1 text exactly as before.
+    """
+    try:
+        return text.encode("latin-1", "backslashreplace").decode("unicode_escape")
+    except UnicodeDecodeError:
+        return text
+
+
 @dataclass
 class MultitestSession:
     """Represents an active multitest listening session"""
@@ -474,17 +521,30 @@ class MultitestCommand(BaseCommand):
     usage = "multitest"
     examples = ["multitest", "mt"]
 
+    # Reply used when response_format is blank. Rendered through the same piped
+    # engine as a configured template, so the two cannot drift apart.
+    DEFAULT_FORMAT = "Paths({path_count}):\n{paths}"
+
     # Web-viewer settings schema (see modules/settings_schema.py)
     settings_schema = [
         {"key": "response_format", "label": "Response format", "type": "str",
          "default": "",
          "help": "Result template. Empty = default.",
-         "template": template_spec("format", {
-             "sender": "Sender's name",
-             "path_count": "Number of unique paths heard",
-             "paths": "The paths, laid out per Path layout",
-             "listening_duration": "Seconds the bot listened",
-         }, notes=["\\n starts a new line."], preview="multitest")},
+         "template": template_spec(
+             "piped",
+             MESSAGE_PLACEHOLDERS + ("path_count", "paths", "listening_duration"),
+             notes=[
+                 "The message placeholders describe the triggering message, the one "
+                 "whose packet the bot listened for.",
+                 "Filters and quoted literals switch the template to the piped engine. "
+                 "Without them it renders with str.format, as it always has: {{ }} and "
+                 "format specs such as {path_count:03d} work, and an unknown placeholder "
+                 "sends the default reply. The two can't be mixed.",
+                 "\\n starts a new line.",
+             ],
+             blank_default=DEFAULT_FORMAT,
+             preview="multitest",
+         )},
         {"key": "condense_paths", "label": "Path layout", "type": "enum",
          "options": [
              {"value": "true", "label": "Condensed tree (default)"},
@@ -520,16 +580,24 @@ class MultitestCommand(BaseCommand):
     def _load_config(self):
         """Load configuration for multitest command"""
         response_format = self.get_config_value('Multitest_Command', 'response_format', fallback='')
+        # Which engine renders the template; see _template_engine.
+        self.response_engine: TemplateEngine = "piped"
         if response_format and response_format.strip():
             # Strip quotes if present (config parser may add them)
             response_format = self._strip_quotes_from_config(response_format).strip()
-            # Decode escape sequences (e.g., \n -> newline)
-            try:
-                # Use encode/decode to convert escape sequences to actual characters
-                self.response_format = response_format.encode('latin-1').decode('unicode_escape')
-            except (UnicodeDecodeError, UnicodeEncodeError):
-                # If decoding fails, use as-is (fallback)
-                self.response_format = response_format
+            self.response_engine = _template_engine(response_format)
+            if _mixes_template_syntax(response_format):
+                self.logger.warning(
+                    "[Multitest_Command] response_format mixes |filters or quoted literals "
+                    "with str.format-only syntax ({{ }}, a format spec such as {path_count:03d}, "
+                    "or a \\u escape); rendering it with str.format as before, which cannot "
+                    "read the filters"
+                )
+            if self.response_engine == "piped":
+                # Decoded like every other piped response template.
+                self.response_format = decode_escape_sequences(response_format)
+            else:
+                self.response_format = _decode_legacy_escapes(response_format)
         else:
             self.response_format = None  # Use default format
 
@@ -847,6 +915,57 @@ class MultitestCommand(BaseCommand):
         except Exception as e:
             self.logger.debug(f"Error scanning recent RF data for user {session.user_id}: {e}")
 
+    async def _render_reply(
+        self,
+        message: MeshMessage,
+        template: str,
+        *,
+        paths_text: str,
+        path_count: int,
+        listening_duration: int,
+        engine: TemplateEngine = "piped",
+    ) -> str:
+        """Render the result template.
+
+        Both engines take every standard message field (``{packet_hash}``,
+        ``{path}``, ``{hops}``, ``{snr}``, ...) describing the *triggering*
+        message, plus this command's ``{path_count}``, ``{paths}`` and
+        ``{listening_duration}``.
+
+        ``format`` is ``str.format``, as response_format always was: ``{{ }}``
+        and format specs work, and a template it cannot render (an unknown
+        placeholder, a bad spec) sends the default reply instead.
+
+        ``piped`` is the engine of the test reply and the path reply prefix, with
+        its ``|filter`` chains; an unknown placeholder renders as nothing there.
+        It runs off the event loop, because a ``shorten`` filter makes a blocking
+        HTTP call that rendered inline would stall radio RX and every other
+        handler for its whole timeout.
+        """
+        default = f"Paths({path_count}):\n{paths_text}"
+        try:
+            fields: dict[str, Any] = self.get_standard_placeholder_fields(message)
+            fields.update({
+                'sender': message.sender_id or "Unknown",
+                'path_count': path_count,
+                'paths': paths_text,
+                'listening_duration': listening_duration,
+            })
+            if engine == "format":
+                return template.format(**fields)
+            return await format_piped_template_async(
+                template,
+                {k: str(v) for k, v in fields.items()},
+                message=message,
+                logger=self.logger,
+                config=self.bot.config,
+                prefix_hex_chars=getattr(self.bot, 'prefix_hex_chars', 2),
+            )
+        except (KeyError, ValueError, IndexError, AttributeError) as e:
+            # Fall back to the plain path list rather than dropping the reply.
+            self.logger.debug(f"Error formatting multitest response: {e}, using default format")
+            return default
+
     async def execute(self, message: MeshMessage) -> bool:
         """Execute the multitest command"""
         user_id = message.sender_id or "unknown"
@@ -981,22 +1100,20 @@ class MultitestCommand(BaseCommand):
                 paths_text = "\n".join(sorted_paths)
             path_count = len(sorted_paths)
 
-            # Use configured format if available, otherwise use default
+            # Configured template or the built-in default. The default is piped,
+            # and renders the same text str.format did.
             if self.response_format:
-                try:
-                    response = self.response_format.format(
-                        sender=message.sender_id or "Unknown",
-                        path_count=path_count,
-                        paths=paths_text,
-                        listening_duration=int(session.listening_duration)
-                    )
-                except (KeyError, ValueError) as e:
-                    # If formatting fails, fall back to default
-                    self.logger.debug(f"Error formatting multitest response: {e}, using default format")
-                    response = f"Paths({path_count}):\n{paths_text}"
+                template, engine = self.response_format, self.response_engine
             else:
-                # Default format
-                response = f"Paths({path_count}):\n{paths_text}"
+                template, engine = self.DEFAULT_FORMAT, "piped"
+            response = await self._render_reply(
+                message,
+                template,
+                paths_text=paths_text,
+                path_count=path_count,
+                listening_duration=int(session.listening_duration),
+                engine=engine,
+            )
         else:
             # Provide more helpful error message with diagnostic info
             matching_packets = 0

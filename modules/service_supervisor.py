@@ -7,14 +7,25 @@ from __future__ import annotations
 
 import asyncio
 import time
+from enum import Enum, auto
+from functools import partial
 from typing import Any
+
+
+class RestartPhase(Enum):
+    SUPPRESSED = auto()
+    RESTARTING = auto()
+    HEALTHY = auto()
+    BACKOFF = auto()
+    DUE = auto()
 
 
 class ServiceSupervisorMixin:
     """Mixed into MeshCoreBot."""
 
     _service_restart_failures: Any
-    _service_restarting: Any
+    _service_restarting: dict[str, asyncio.Task[bool]]
+    _shutdown_event: Any
     config: Any
     connected: Any
     db_manager: Any
@@ -41,21 +52,43 @@ class ServiceSupervisorMixin:
             if not self._service_restart_due(name, service, now, backoff):
                 continue
             self.logger.warning(f"Service '{name}' unhealthy, attempting restart...")
-            asyncio.create_task(self._restart_service(name, service))
+            # Reserve before yielding to another health tick. Task identity
+            # fences late callbacks, including cancellation before first run.
+            task = asyncio.create_task(self._restart_service(name, service))
+            self._service_restarting[name] = task
+            task.add_done_callback(partial(self._release_restart, name))
 
-    def _service_restart_due(self, name: str, service: Any, now: float, backoff: float) -> bool:
-        """Whether the health loop should restart *service* now."""
-        if not getattr(service, 'enabled', True):
-            return False
+    def _release_restart(self, name: str, task: asyncio.Task[bool]) -> None:
+        if self._service_restarting.get(name) is task:
+            del self._service_restarting[name]
+
+    async def _cancel_service_restarts(self) -> None:
+        tasks = [task for task in self._service_restarting.values() if task is not asyncio.current_task()]
+        for task in tasks:
+            task.cancel()
+        if tasks:
+            await asyncio.gather(*tasks, return_exceptions=True)
+
+    def _restart_wanted(self, service: Any) -> bool:
+        return not self._shutdown_event.is_set() and bool(getattr(service, 'enabled', True))
+
+    def _service_restart_phase(self, name: str, service: Any, now: float, backoff: float) -> RestartPhase:
+        if not self._restart_wanted(service):
+            return RestartPhase.SUPPRESSED
+        if name in self._service_restarting:
+            return RestartPhase.RESTARTING
         try:
             if service.is_healthy():
-                return False
+                return RestartPhase.HEALTHY
         except Exception:
             pass
-        if name in self._service_restarting:
-            return False
         last_failure = self._service_restart_failures.get(name)
-        return last_failure is None or now - last_failure >= backoff
+        if last_failure is not None and now - last_failure < backoff:
+            return RestartPhase.BACKOFF
+        return RestartPhase.DUE
+
+    def _service_restart_due(self, name: str, service: Any, now: float, backoff: float) -> bool:
+        return self._service_restart_phase(name, service, now, backoff) is RestartPhase.DUE
 
     def _note_if_service_not_running(self, service_name: str, service_instance: Any) -> bool:
         """Back off a service whose start() returned without running; True if so.
@@ -86,10 +119,23 @@ class ServiceSupervisorMixin:
         """Stop and start a service. Used when is_healthy() is False.
         Returns True on success, False on failure. Exceptions are caught and logged.
         """
-        self._service_restarting.add(service_name)
+        def current() -> bool:
+            return self._restart_wanted(service_instance) and (
+                service_name not in self._service_restarting
+                or (self._service_restarting[service_name] is asyncio.current_task()
+                    and self.services.get(service_name) is service_instance)
+            )
+
+        if not current():
+            return False
         try:
             await service_instance.stop()
+            if not current():
+                return False
             await service_instance.start()
+            if not current():
+                await service_instance.stop()
+                return False
             if self._note_if_service_not_running(service_name, service_instance):
                 return False
             if not service_instance.is_healthy():
@@ -101,11 +147,11 @@ class ServiceSupervisorMixin:
             self._service_restart_failures.pop(service_name, None)
             return True
         except Exception as e:
+            if not current():
+                return False
             self.logger.error(f"Failed to restart service '{service_name}': {e}")
             self._service_restart_failures[service_name] = time.time()
             return False
-        finally:
-            self._service_restarting.discard(service_name)
 
     async def get_system_health(self) -> dict[str, Any]:
         """Aggregate health status from all components.

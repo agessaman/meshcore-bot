@@ -217,13 +217,22 @@ class TestPageRoutes:
         resp = client.get("/realtime")
         assert resp.status_code == 200
 
-    def test_realtime_is_one_tape(self, client):
-        """Realtime is one receiver tape: strip, filters, keep tray, no three-panel grid."""
+    def test_realtime_shares_one_feed_across_layouts(self, client):
+        """Tape is the default. Columns use the same controls and keep tray."""
         html = client.get("/realtime").data.decode()
         for marker in ('id="rt-tape"', 'id="rt-lamp"', 'id="rt-last"', 'id="rt-rate"',
                        'id="rt-pause"', 'id="rt-pending"', 'id="rt-search"', 'id="rt-kept-list"',
                        'name="rt-kind"', 'id="packetDetailModal"'):
             assert marker in html, marker
+        assert 'value="tape" aria-controls="rt-tape" checked' in html
+        assert 'value="columns" aria-controls="rt-columns"' in html
+        assert 'id="rt-columns" hidden' in html
+        assert re.findall(r'<ol data-kind="(\w+)"', html) == ["command", "packet", "message"]
+        for kind, icon in (("command", "robot"), ("packet", "tower-broadcast"), ("message", "comment")):
+            assert f'rt-column--{kind}" aria-labelledby="rt-{kind}-title"' in html
+            header = html.split(f'<h2 id="rt-{kind}-title">', 1)[1].split("</h2>", 1)[0]
+            assert f'fa-{icon}" aria-hidden="true"' in header
+            assert kind.capitalize() + "s" in header
         for retired in ('id="command-card"', 'id="packet-card"', 'id="message-card"', 'rt-filter-cb'):
             assert retired not in html, retired
         # Rows join packet, message and command by hash; replies fold their echoes in

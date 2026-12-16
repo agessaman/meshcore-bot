@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
-"""Unit tests for lazy NWS alert coverage handling (international / HTTP 400)."""
+"""Unit tests for NWS alert coverage and delivery."""
 
+import asyncio
 import configparser
 from unittest.mock import AsyncMock, Mock, call
 
@@ -8,6 +9,7 @@ import pytest
 import requests
 
 from modules import nws_coverage
+from modules.command_manager import ChannelSendOutcome
 from modules.commands.wx_command import WxCommand
 from modules.service_plugins.weather_service import WeatherService
 
@@ -27,7 +29,7 @@ def _build_bot(mock_logger, config):
     bot.config = config
     bot.db_manager = Mock()
     bot.command_manager = Mock()
-    bot.command_manager.send_channel_message = AsyncMock()
+    bot.command_manager.send_channel_message_outcome = AsyncMock()
     return bot
 
 
@@ -292,3 +294,196 @@ def test_wx_command_timeout_retries_next_request(mock_logger):
 
     assert call_count == 2
     assert not cmd._nws_no_coverage._points
+
+
+_SENT = ChannelSendOutcome(1, 1)
+_DECLINED = ChannelSendOutcome(0, 1)
+
+
+@pytest.fixture
+def alert_poll(mock_logger, monkeypatch):
+    service = _weather_service(mock_logger, lat=47.6062, lon=-122.3321)
+    clock = Mock(return_value=service._parse_iso_time("2026-06-27T10:01:00Z"))
+    monkeypatch.setattr("modules.service_plugins.weather_service.time", Mock(time=clock))
+    sleep = AsyncMock()
+    monkeypatch.setattr("modules.service_plugins.weather_service.asyncio.sleep", sleep)
+    service._format_alert_compact = AsyncMock(side_effect=lambda alert, **kw: alert["id"])
+    send = service.bot.command_manager.send_channel_message_outcome
+    send.return_value = _SENT
+
+    async def poll(*ids, updated="2026-06-27T10:00:00Z", expires="2026-06-27T11:00:00Z"):
+        entries = "".join(
+            f"<entry><id>{key}</id><title>Test Warning</title>"
+            f"<updated>{updated}</updated><cap:expires>{expires}</cap:expires></entry>"
+            for key in ids
+        )
+        feed = f'<feed xmlns:cap="urn:oasis:names:tc:emergency:cap:1.2">{entries}</feed>'
+        service._get_api_text = Mock(return_value=(_mock_response(), feed))
+        await service._check_weather_alerts()
+        clock.return_value += 120
+
+    return service, poll, send, sleep
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("failure", [_DECLINED, RuntimeError("offline")])
+async def test_alert_failed_send_retries_outside_issue_window(alert_poll, failure, mock_logger):
+    service, poll, send, sleep = alert_poll
+    send.side_effect = [failure, _SENT]
+    await poll("a", "a")
+    assert not service.seen_alert_ids
+    assert send.await_count == 1
+    assert call("Weather alert sent: Test Warning") not in mock_logger.info.call_args_list
+    assert sleep.await_count == int(failure is _DECLINED)
+    await poll("a", "old")
+    assert not service._alert_failures
+    await poll("a")
+    assert [args.args[1] for args in send.await_args_list] == ["a", "a"]
+    assert service.seen_alert_ids == {"a"}
+
+
+@pytest.mark.asyncio
+async def test_alert_duplicate_in_and_across_polls(alert_poll):
+    service, poll, send, sleep = alert_poll
+    await poll("a", "a")
+    await poll("a")
+    assert send.await_count == 1
+    sleep.assert_awaited_once_with(2)
+    assert service.seen_alert_ids == {"a"}
+
+
+@pytest.mark.asyncio
+async def test_alert_partial_batch(alert_poll):
+    service, poll, send, sleep = alert_poll
+    send.side_effect = [_SENT, _DECLINED, _SENT, _SENT]
+    await poll("a", "b", "c")
+    assert sleep.await_args_list == [call(2)] * 3
+    assert service.seen_alert_ids == {"a", "c"}
+    await poll("a", "b", "c")
+    assert [args.args[1] for args in send.await_args_list] == ["a", "b", "c", "b"]
+
+
+@pytest.mark.asyncio
+async def test_alert_stop_during_pacing(alert_poll):
+    service, poll, send, sleep = alert_poll
+    send.side_effect = [_SENT, _DECLINED, _SENT, _SENT]
+    sleep.side_effect = [None, asyncio.CancelledError()]
+    with pytest.raises(asyncio.CancelledError):
+        await poll("a", "b", "c")
+    assert service.seen_alert_ids == {"a"}
+    sleep.side_effect = None
+    await poll("a", "b", "c")
+    assert [args.args[1] for args in send.await_args_list] == ["a", "b", "b", "c"]
+
+
+@pytest.mark.asyncio
+async def test_alert_retry_requires_active_unexpired_entry(alert_poll):
+    service, poll, send, _ = alert_poll
+    send.return_value = _DECLINED
+    await poll("expired", "gone", expires="2026-06-27T10:03:00Z")
+    await poll("expired", expires="2026-06-27T10:03:00Z")
+    assert send.await_count == 2
+    assert service._format_alert_compact.await_count == 2
+    assert not service.seen_alert_ids
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("failure", [_DECLINED, RuntimeError("offline")])
+async def test_alert_attempt_limit(alert_poll, mock_logger, failure):
+    service, poll, send, _ = alert_poll
+    send.side_effect = [failure] * 4
+    for _ in range(4):
+        await poll("a")
+    assert send.await_count == 3
+    assert not service.seen_alert_ids
+    mock_logger.warning.assert_called_with("Giving up on weather alert %s after %s attempts", "a", 3)
+
+
+@pytest.mark.asyncio
+async def test_alert_trim_does_not_replay_active_ids_without_issue_time(alert_poll):
+    service, poll, send, _ = alert_poll
+    ids = [str(i) for i in range(101)]
+    await poll(*ids, updated="")
+    assert len(service.seen_alert_ids) == 100
+    await poll(*ids, updated="")
+    assert send.await_count == len(ids)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("expiry, attempts", [("", 2), ("invalid", 1)])
+async def test_alert_retry_without_iso_expiry(alert_poll, expiry, attempts):
+    _, poll, send, _ = alert_poll
+    send.return_value = _DECLINED
+    await poll("a", expires=expiry)
+    await poll("a", expires=expiry)
+    assert send.await_count == attempts
+
+
+@pytest.mark.asyncio
+async def test_alert_expires_during_formatting(alert_poll):
+    from modules.service_plugins import weather_service
+
+    service, poll, send, sleep = alert_poll
+
+    async def format_alert(alert, **kwargs):
+        weather_service.time.time.return_value += 61
+        return alert["id"]
+
+    service._format_alert_compact.side_effect = format_alert
+    await poll("a", expires="2026-06-27T10:02:00Z")
+    service._format_alert_compact.assert_awaited_once()
+    send.assert_not_awaited()
+    sleep.assert_not_awaited()
+    assert not service.seen_alert_ids
+    assert not service._alert_failures
+
+
+@pytest.mark.asyncio
+async def test_alert_absence_clears_active_state_but_preserves_history(alert_poll):
+    service, poll, send, _ = alert_poll
+    send.side_effect = [_SENT, _DECLINED]
+    await poll("sent", "failed")
+    await poll()
+    assert not service._active_deliveries
+    assert not service._alert_failures
+    await poll("sent", updated="")
+    assert send.await_count == 2
+
+
+@pytest.mark.asyncio
+async def test_alert_issued_at_previous_check_is_included(alert_poll):
+    _, poll, send, _ = alert_poll
+    await poll()
+    await poll("edge", updated="2026-06-27T10:01:00Z")
+    send.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+async def test_partial_weather_alert_reuses_formatted_text_after_exception(alert_poll):
+    service, poll, send, _ = alert_poll
+    service._format_alert_compact.side_effect = ["original link", "different link"]
+    send.side_effect = [ChannelSendOutcome(2, 4), RuntimeError("offline"), ChannelSendOutcome(4, 4)]
+    await poll("a")
+    await poll("a")
+    assert not service.seen_alert_ids
+    await poll("a")
+    assert [c.kwargs["start_chunk"] for c in send.await_args_list] == [0, 2, 2]
+    assert [c.args[1] for c in send.await_args_list] == ["original link"] * 3
+    service._format_alert_compact.assert_awaited_once()
+    assert service.seen_alert_ids == {"a"}
+    assert not service._alert_progress
+
+
+@pytest.mark.asyncio
+async def test_partial_weather_alert_cleanup(alert_poll):
+    service, poll, send, _ = alert_poll
+    send.return_value = ChannelSendOutcome(1, 2)
+    await poll("gone", "expired", expires="2026-06-27T10:03:00Z")
+    assert set(service._alert_progress) == {"gone", "expired"}
+    await poll("expired", expires="2026-06-27T10:03:00Z")
+    assert not service._alert_progress
+    for _ in range(3):
+        await poll("limit", updated="")
+    assert service._alert_failures["limit"] == 3
+    assert not service._alert_progress
+    assert not service.seen_alert_ids

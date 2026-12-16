@@ -88,6 +88,22 @@ def _call_with_optional_user_id(method: Any, user_id: str | None) -> Any:
     return method()
 
 
+@dataclass(frozen=True)
+class ChannelSendOutcome:
+    """Cumulative progress through a channel message."""
+
+    accepted_chunks: int
+    total_chunks: int
+
+    @property
+    def ok(self) -> bool:
+        return self.accepted_chunks == self.total_chunks
+
+    @property
+    def partial(self) -> bool:
+        return 0 < self.accepted_chunks < self.total_chunks
+
+
 @dataclass
 class InternetStatusCache:
     """Thread-safe cache for internet connectivity status.
@@ -1432,66 +1448,101 @@ class CommandManager:
         uses that scope for this send then restores global flood. When neither is set,
         scope defaults to global flood. Scope values "" / "*" / "0" mean global.
         """
-        if not self.bot.connected or not self.bot.meshcore:
-            return False
+        outcome = await self.send_channel_message_outcome(
+            channel, content, command_id=command_id,
+            skip_user_rate_limit=skip_user_rate_limit, rate_limit_key=rate_limit_key,
+            scope=scope, timestamp=timestamp, _skip_length_guard=_skip_length_guard,
+            skip_channel_rate_limit=skip_channel_rate_limit,
+        )
+        return outcome.ok
+
+    async def send_channel_message_outcome(
+        self,
+        channel: str,
+        content: str,
+        command_id: str | None = None,
+        skip_user_rate_limit: bool = False,
+        rate_limit_key: str | None = None,
+        scope: str | None = None,
+        timestamp: datetime | None = None,
+        _skip_length_guard: bool = False,
+        skip_channel_rate_limit: bool = False,
+        *,
+        start_chunk: int = 0,
+    ) -> ChannelSendOutcome:
+        """Store accepted_chunks and pass it as start_chunk on retry.
+
+        Keep the text, channel, scope and byte budget unchanged. The count
+        includes chunks accepted on earlier attempts.
+        """
+        # An oversized frame gets no confirmation and can trigger radio recovery.
+        # Plan the split before admission so suppressed retries keep their count.
+        chunks = None
+        if not _skip_length_guard:
+            budget = self.channel_body_budget(channel=channel, scope=scope)
+            content_bytes = len(content.encode("utf-8"))
+            if content_bytes > budget:
+                chunks = self.split_text_into_numbered_utf8_chunks(content, budget)
+
+        total = len(chunks) if chunks is not None else 1
+        if not 0 <= start_chunk <= total:
+            raise ValueError("start_chunk must be between zero and the total chunk count")
+        progress = ChannelSendOutcome(start_chunk, total)
+        if progress.ok or not self.bot.connected or not self.bot.meshcore:
+            return progress
 
         if self.bot.is_radio_zombie:
             self.bot.logger.warning("send_channel_message suppressed — radio is in zombie state; power cycle required")
-            return False
+            return progress
         if self.bot.is_radio_offline:
             allowed, trial = self.bot._admit_measured_send()
             if not allowed:
                 self.bot.logger.warning(
                     "send_channel_message suppressed — radio is offline (repeated send timeouts)"
                 )
-                return False
-            return await self.bot._send_as_offline_trial(
-                trial,
-                lambda: self.send_channel_message(
+                return progress
+
+            async def send_trial() -> bool:
+                nonlocal progress
+                progress = await self.send_channel_message_outcome(
                     channel, content, command_id=command_id,
                     skip_user_rate_limit=skip_user_rate_limit, rate_limit_key=rate_limit_key,
                     scope=scope, timestamp=timestamp, _skip_length_guard=_skip_length_guard,
                     skip_channel_rate_limit=skip_channel_rate_limit,
-                ),
-            )
+                    start_chunk=start_chunk,
+                )
+                return progress.ok
 
-        # Central channel length guard, mirroring the DM guard in send_dm. The
-        # firmware's MAX_TEXT_LEN is 160 and the body rides inside
-        # "<username>: <body>", so an oversized body never produces the
-        # confirmation event this send waits for. That burns the
-        # no_event_received retries below and then reads as a dead transport,
-        # bouncing the radio. Split to the budget instead of putting an
-        # undeliverable payload on the air.
-        if not _skip_length_guard:
-            budget = self.channel_body_budget(channel=channel, scope=scope)
-            content_bytes = len(content.encode("utf-8"))
-            if content_bytes > budget:
-                chunks = self.split_text_into_numbered_utf8_chunks(content, budget)
+            await self.bot._send_as_offline_trial(trial, send_trial)
+            return progress
+
+        if chunks is not None:
+            self.logger.warning(
+                "Channel message to %s exceeds %d UTF-8 bytes (%d); "
+                "auto-splitting into %d chunk(s)",
+                channel,
+                budget,
+                content_bytes,
+                len(chunks),
+            )
+            for link in self.links_split_across(content, chunks):
                 self.logger.warning(
-                    "Channel message to %s exceeds %d UTF-8 bytes (%d); "
-                    "auto-splitting into %d chunk(s)",
-                    channel,
+                    "Link too long for one %d-byte message and had to be cut, so it "
+                    "will not be clickable: %s — shorten links before sending",
                     budget,
-                    content_bytes,
-                    len(chunks),
+                    link,
                 )
-                for link in self.links_split_across(content, chunks):
-                    self.logger.warning(
-                        "Link too long for one %d-byte message and had to be cut, so it "
-                        "will not be clickable: %s — shorten links before sending",
-                        budget,
-                        link,
-                    )
-                return await self.send_channel_messages_chunked(
-                    channel,
-                    chunks,
-                    command_id=command_id,
-                    skip_user_rate_limit=skip_user_rate_limit,
-                    rate_limit_key=rate_limit_key,
-                    scope=scope,
-                    timestamp=timestamp,
-                    skip_channel_rate_limit=skip_channel_rate_limit,
-                )
+            return await self._send_channel_chunks_outcome(
+                channel,
+                chunks,
+                start_chunk=start_chunk,
+                command_id=command_id,
+                skip_user_rate_limit=skip_user_rate_limit,
+                rate_limit_key=rate_limit_key,
+                scope=scope,
+                timestamp=timestamp,
+                skip_channel_rate_limit=skip_channel_rate_limit,
+            )
 
         # Check all rate limits (including per-channel)
         can_send, reason = await self._check_rate_limits(
@@ -1502,7 +1553,7 @@ class CommandManager:
         if not can_send:
             if reason:
                 self.logger.warning(reason)
-            return False
+            return progress
 
         try:
             # Get channel number from channel name
@@ -1511,7 +1562,7 @@ class CommandManager:
             # Check if channel was found (None indicates channel name not found)
             if channel_num is None:
                 self.logger.error(f"Channel '{channel}' not found. Cannot send message.")
-                return False
+                return progress
 
             self.logger.info(f"Sending channel message to {channel} (channel {channel_num}): {content}")
 
@@ -1611,11 +1662,11 @@ class CommandManager:
                                 "Channel sent listener error: %s", e, exc_info=True
                             )
                     asyncio.create_task(_run_listener(cb, synthetic_event))
-            return success
+            return ChannelSendOutcome(int(success), 1)
 
         except Exception as e:
             self.logger.error(f"Failed to send channel message: {e}")
-            return False
+            return progress
 
     async def send_channel_messages_chunked(
         self,
@@ -1651,10 +1702,30 @@ class CommandManager:
         Returns:
             bool: True if all chunks were sent successfully, False on first failure.
         """
+        outcome = await self._send_channel_chunks_outcome(
+            channel, chunks, command_id=command_id,
+            skip_user_rate_limit=skip_user_rate_limit, rate_limit_key=rate_limit_key,
+            scope=scope, timestamp=timestamp, skip_channel_rate_limit=skip_channel_rate_limit,
+        )
+        return outcome.ok
+
+    async def _send_channel_chunks_outcome(
+        self,
+        channel: str,
+        chunks: list[str],
+        *,
+        command_id: str | None = None,
+        skip_user_rate_limit: bool = True,
+        rate_limit_key: str | None = None,
+        scope: str | None = None,
+        timestamp: datetime | None = None,
+        skip_channel_rate_limit: bool = False,
+        start_chunk: int = 0,
+    ) -> ChannelSendOutcome:
         if not chunks:
-            return True
+            return ChannelSendOutcome(0, 0)
         sleep_time = self._chunk_spacing_seconds()
-        for i, chunk in enumerate(chunks):
+        for i in range(start_chunk, len(chunks)):
             if i > 0:
                 await self.bot.bot_tx_rate_limiter.wait_for_tx()
                 await asyncio.sleep(sleep_time)
@@ -1663,7 +1734,7 @@ class CommandManager:
             skip_channel_first = skip_channel_rate_limit if i == 0 else True
             success = await self.send_channel_message(
                 channel,
-                chunk,
+                chunks[i],
                 command_id=command_id,
                 skip_user_rate_limit=skip_first,
                 rate_limit_key=key_first,
@@ -1678,8 +1749,8 @@ class CommandManager:
                 self.logger.warning(
                     "Chunked channel send failed at chunk %d of %d to %s", i + 1, len(chunks), channel
                 )
-                return False
-        return True
+                return ChannelSendOutcome(i, len(chunks))
+        return ChannelSendOutcome(len(chunks), len(chunks))
 
     def _find_help_command(self, lookup_name: str) -> Any | None:
         """Resolve an exact command name or alias."""
@@ -2250,7 +2321,7 @@ class CommandManager:
                             await self.send_response(message, error_msg)
                             response_sent = True
                         # Otherwise, silently ignore (channel not configured for this command)
-                    elif command.requires_admin_access():
+                    elif command.requires_admin_access() and command.admin_access_denied(message):
                         error_msg = command.translate('errors.access_denied', command=command_name)
                         await self.send_response(message, error_msg)
                         response_sent = True

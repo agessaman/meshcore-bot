@@ -28,6 +28,12 @@ updates:
     schedule:
       interval: monthly
     open-pull-requests-limit: 5
+    # constraints-armv7.txt holds these one release behind on purpose, so
+    # 32-bit ARM installs resolve to piwheels wheels. Raise them by hand only
+    # after piwheels has wheels for every Debian Python (see that file).
+    ignore:
+      - dependency-name: "ephem"
+      - dependency-name: "brotli"
     groups:
       python:
         patterns: ["*"]

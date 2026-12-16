@@ -914,6 +914,17 @@ def _m0025_neighbor_inbound_snr(cursor: sqlite3.Cursor) -> None:
         _add_column(cursor, "neighbor_observations", "snr_in", "REAL")
 
 
+def _m0026_pending_feed_order(cursor: sqlite3.Cursor) -> None:
+    """Seek directly to a feed's next pending message, skipping sent history."""
+    if not _table_exists(cursor, "feed_message_queue"):
+        return
+    cursor.execute("""
+        CREATE INDEX IF NOT EXISTS idx_fmq_pending_feed_order
+        ON feed_message_queue(feed_id, priority DESC, queued_at, id)
+        WHERE sent_at IS NULL
+    """)
+
+
 # ---------------------------------------------------------------------------
 # Migration registry — append new entries here, never remove or reorder.
 # ---------------------------------------------------------------------------
@@ -946,6 +957,7 @@ MIGRATIONS: list[MigrationEntry] = [
     (23, "observed_paths: snr/rssi for zero-hop adverts", _m0023_observed_paths_zero_hop_signal),
     (24, "regional flood scope tallies and warning events", _m0024_region_scope_tables),
     (25, "neighbor discovery: inbound snr", _m0025_neighbor_inbound_snr),
+    (26, "feed_message_queue: pending order per feed", _m0026_pending_feed_order),
 ]
 
 

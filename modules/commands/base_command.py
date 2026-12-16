@@ -169,6 +169,10 @@ class BaseCommand(ABC):
         self.bot = bot
         self.logger = bot.logger
         self._last_execution_time: float = 0.0
+        # The admin ACL verdict from the last can_execute() call and the message
+        # it was for, so the command manager can choose its rejection reply
+        # without running (and logging) the check a second time.
+        self._last_admin_verdict: tuple[MeshMessage, bool] | None = None
 
         # Per-user cooldown tracking (for commands that need per-user rate limiting)
         self._user_cooldowns: dict[str, float] = {}
@@ -702,7 +706,23 @@ class BaseCommand(ABC):
                 return False
 
         # Check admin ACL if this command requires admin access
-        return not (self.requires_admin_access() and not self._check_admin_access(message))
+        if self.requires_admin_access():
+            allowed = self._check_admin_access(message)
+            self._last_admin_verdict = (message, allowed)
+            return allowed
+        return True
+
+    def admin_access_denied(self, message: MeshMessage) -> bool:
+        """Whether the admin ACL rejects this message's sender.
+
+        Reuses the verdict can_execute() reached for the same message, so a
+        denial is logged once. Falls back to a fresh check when can_execute()
+        stopped earlier (cooldown, disabled) or a subclass skipped it.
+        """
+        verdict = getattr(self, "_last_admin_verdict", None)
+        if verdict is not None and verdict[0] is message:
+            return not verdict[1]
+        return not self._check_admin_access(message)
 
     def get_metadata(self) -> dict[str, Any]:
         """Get plugin metadata for discovery and registration.

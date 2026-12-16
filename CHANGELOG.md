@@ -6,6 +6,31 @@ semantic versioning.
 
 ## [Unreleased]
 
+## [1.3.1] - 2026-12-16
+
+### Added
+
+- The web viewer's Real-time page has a Tape / Columns toggle ([#420](https://github.com/agessaman/meshcore-bot/issues/420)). Columns splits the same feed into Commands, Packets and Messages side by side, each scrolling on its own under a sticky header with its count and tinted in its kind's color so the columns are easy to tell apart, and stacks them on narrow screens. Rows, filters, search, pause, Kept and the packet breakdown work the same in both views, the Everything/Messages/Commands lens is hidden in Columns because the columns already split by kind, the shared 300-row cap still applies, and the choice is remembered in the browser. Tape stays the default.
+- `[Multitest_Command] response_format` accepts piped placeholders and filters, like the test reply and path reply prefix. A template can use the triggering message's fields (`{sender}`, `{path}`, `{hops}`, `{snr}`, `{rssi}`, `{packet_hash}` and the rest) and filters such as `if_nonempty` and `shorten`, and the Plugins page previews it against sample messages. Templates without a filter chain or quoted literal still render with `str.format` exactly as before.
+
+### Fixed
+
+- Feed posts, weather alerts, and earthquake alerts now resume interrupted sends without repeating chunks the radio already accepted. Chunk progress is kept in memory, so a restart sends the whole message again.
+- Packet capture now reconnects each MQTT broker once when JWT renewal and the watchdog overlap. Late callbacks from a previous connection no longer change broker status.
+- 32-bit ARM installs hold `ephem` at 4.2 again. A dependency update had allowed 4.2.1, which piwheels doesn't build for Python 3.11, so Raspberry Pi OS Bookworm and the armv7 Docker image would have compiled it from source.
+- Database restores now log each phase, identify pending and recovery files, and explain how to recover if rollback fails.
+- Admin commands now recognize DM senders added to the radio's contacts after startup. Admins on cooldown now see the remaining wait time instead of an access denial ([#421](https://github.com/agessaman/meshcore-bot/issues/421)).
+- Daily forecasts ignore duplicate and superseded retries. An older fetch can no longer cancel a newer forecast's retry.
+- Late radio trial results no longer change the failure count after an outage clears. A reconnect stops if shutdown begins while the previous link is closing.
+- Feed delivery records the sent time and activity together. Ready feeds take turns so one backlog cannot fill the batch. Migration 26 indexes pending messages by feed to skip delayed backlogs; 1.3.0 will not start on a database that has it, so keep the pre-upgrade backup if you may need to go back.
+- Failed config reloads now identify components that could not roll back and tell the operator when a restart is needed.
+- Service health checks reserve one restart per service and cancel pending restarts during shutdown.
+- A transport reconnect canceled before it started no longer leaves the bot stuck, ignoring every later disconnect. The pending reconnect task is now kept alive until it finishes.
+- An earthquake alert the radio does not accept is retried on later polls while the quake is inside `time_window_minutes`, instead of counting as posted. A newer quake's success no longer moves the saved high-water time past an older failure, quakes with the same timestamp are each posted once, and a failed link message no longer re-sends the alert. Retry progress survives a restart.
+- A weather alert the radio does not accept, or whose send fails, is retried on later checks instead of being marked seen. Retries stop after three attempts, once the alert expires, or when it leaves the NWS feed, and only accepted alerts count as delivered, so trimming the seen-alert history can no longer re-send one that is still active.
+- Feeds back off after failed sends, suppress repeated errors, and retry database writes without resending accepted messages during the same run.
+- Dashboard top lists keep each rank and count aligned with its name when long names are truncated.
+
 ## [1.3.0] - 2026-12-06
 
 ### Added
@@ -102,6 +127,7 @@ semantic versioning.
 ### Changed
 
 - The Docker healthcheck reports whether the bot's event loop is alive instead of whether PID 1 exists. The bot touches `<db_path>.heartbeat` every 30 seconds and `python3 -m modules.healthcheck` fails once it is more than two minutes old. An offline radio does not make the container unhealthy. The add-on image inherits the check and points it at `/config/config.ini` through `MESHCORE_BOT_CONFIG`.
+- `[Multitest_Command] response_format` can now use the triggering message's `{sender}`, `{connection_info}`, `{path}`, `{hops}`, `{hops_label}`, `{timestamp}`, `{snr}`, `{rssi}` and `{packet_hash}` besides multitest's own `{path_count}`, `{paths}` and `{listening_duration}`. A template that uses a pipe filter or a quoted literal is rendered by the same engine as `[Test_Command] response_format` and `[Path_Command] reply_prefix`, so it can chain `|pathbytes_min:N`, `|hops_min:N`, `|prefix_if_nonempty:L`, `|if_nonempty:L` (alias `if_notempty`) and `|shorten` (alias `shorten_url`) — for example a packet link that disappears, label and all, when RF correlation found no hash: `{packet_hash|if_notempty:"https://scope.example.net/#/packets/{packet_hash}"|shorten}`. Such a reply is rendered off the event loop, since `shorten` makes a blocking HTTP call. Every other template still renders with `str.format` exactly as before (`{{`/`}}`, format specs such as `{path_count:03d}`, `\uXXXX`, and the default reply on an unknown placeholder); a template that mixes that syntax with filters stays on `str.format` and logs a warning. A template containing an emoji (or any other non-latin-1 character) no longer leaves its `\n` literal. The web viewer's Plugins page previews it against the same three sample messages as the `test` reply, with whichever engine the bot would use, so a filter's effect is visible before saving.
 - Web viewer colors: the dashboard's payload mix gives each packet type the same color as the multibyte chart instead of a color by rank, and the role mix gives each role a fixed color matching the Mesh page. Real-time's channel dots use 20 colors that avoid the status red, amber and green, and up to 20 channels never share one. Real-time rows show SNR before the hop count so it survives on a phone, a repeated packet lights only its count instead of the whole row, and the dashboard says "1 client" and uses American spelling throughout.
 - The web viewer serves all of its front-end libraries itself (Bootstrap, Font Awesome, Socket.IO, Chart.js, Leaflet, MapLibre GL, maplibre-gl-leaflet, vis-network, js-sha256) along with the login page's fonts, instead of loading them from jsDelivr, cdnjs, unpkg and Google Fonts, so every page works on a LAN with no internet. Only map tiles still need it. The Content-Security-Policy now allows no CDN hosts. Chart.js and js-sha256 load only on the pages that use them, and Moment.js is no longer loaded. The library versions are pinned in `scripts/web-vendor/package.json`; Dependabot opens pull requests for security fixes and new releases, a workflow adds the regenerated files to them, and CI fails if the vendored files don't match the lockfile.
 - On phones and tablets, web viewer controls are sized for touch (44px buttons and fields, 36px small controls, 24px checkboxes and switches), card headers wrap their controls instead of squeezing the title, and the radio offline and zombie banners are shorter. Desktop layouts are unchanged.
@@ -1366,6 +1392,7 @@ hardening fixes.
 - Discord integration, kg7qin integration notes (`f2936be`, `de6279c`).
 
 [Unreleased]: https://github.com/agessaman/meshcore-bot/compare/v1.3.0...HEAD
+[1.3.1]: https://github.com/agessaman/meshcore-bot/compare/v1.3.0...v1.3.1
 [1.3.0]: https://github.com/agessaman/meshcore-bot/compare/v1.2.0...v1.3.0
 [1.2.0]: https://github.com/agessaman/meshcore-bot/compare/v1.1.0...v1.2.0
 [1.1.0]: https://github.com/agessaman/meshcore-bot/compare/v1.0.0...v1.1.0
