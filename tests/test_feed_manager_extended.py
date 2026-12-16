@@ -716,6 +716,25 @@ async def test_completion_retries_without_resending(fm_with_db, deleted):
         assert conn.execute("SELECT count(sent_at) FROM feed_message_queue").fetchone()[0] == int(not deleted)
 
 
+async def test_failed_completions_rotate_between_polls(fm_with_db):
+    fm = fm_with_db
+    db = fm.bot.db_manager
+    _seed_feed_subscription(db)
+    _seed_feed_subscription(db, 2, "news")
+    with db.connection() as conn, conn:
+        conn.executemany("""INSERT INTO feed_message_queue (feed_id, channel_name, message, item_id)
+                            VALUES (?, 'general', ?, ?)""", [(1, "first", "a"), (2, "second", "b")])
+    send = fm.bot.command_manager.send_channel_message = AsyncMock(return_value=True)
+    with patch.object(fm, "_complete_delivery", side_effect=sqlite3.OperationalError("busy")) as complete:
+        await fm.process_message_queue()
+        complete.reset_mock()
+        await fm.process_message_queue()
+        assert complete.call_count == 1
+        await fm.process_message_queue()
+        assert [call.args[0]["item_id"] for call in complete.call_args_list] == ["a", "b"]
+    assert send.await_count == 2
+
+
 async def test_pending_completion_does_not_block_ready_messages(fm_with_db):
     fm = fm_with_db
     db = fm.bot.db_manager

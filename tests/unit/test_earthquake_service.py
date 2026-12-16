@@ -19,8 +19,11 @@ def _earthquake_service(metadata, *results):
 
     bot = MagicMock()
     bot.config = configparser.ConfigParser()
-    bot.db_manager.get_metadata.side_effect = metadata.get
-    bot.db_manager.set_metadata.side_effect = metadata.__setitem__
+    if metadata is None:
+        bot.db_manager = None
+    else:
+        bot.db_manager.get_metadata.side_effect = metadata.get
+        bot.db_manager.set_metadata.side_effect = metadata.__setitem__
     bot.command_manager.send_channel_message = AsyncMock(side_effect=results)
     with patch("requests.Session"):
         service = EarthquakeService(bot)
@@ -117,3 +120,75 @@ def test_earthquake_skipped_alert_is_seen():
     service._format_quake = lambda quake: ""
     assert _poll_quakes(service, _quake("skip", int(time.time() * 1000))) == []
     assert service.seen_event_ids == {"skip"}
+
+
+def test_earthquake_progress_without_database():
+    service = _earthquake_service(None, True)
+    now = int(time.time() * 1000)
+    quake = _quake("q1", now)
+    assert _poll_quakes(service, quake) == ["q1"]
+    assert service._last_posted_time_ms == now
+    assert _poll_quakes(service, quake) == []
+
+
+@pytest.mark.parametrize("raw", [
+    "not JSON",
+    '{"watermark": 200, "completed": {"q": 200}}',
+    '{"watermark": 200, "completed": [], "pending": {}}',
+    '{"watermark": null, "completed": {"q": 200}, "pending": {"p": 300}}',
+    '{"watermark": 200, "completed": {}, "pending": {"p": "bad"}}',
+])
+def test_earthquake_invalid_progress_keeps_legacy_timestamp(raw):
+    service = _earthquake_service({"earthquake_last_posted_time": "100", "earthquake_alert_progress": raw})
+    service.logger.warning.assert_called_once_with("Invalid earthquake alert progress")
+    assert service._last_posted_time_ms == 100
+    assert not service.seen_event_ids
+    assert not service._pending
+
+
+def test_earthquake_older_snapshot_is_ignored():
+    service = _earthquake_service({
+        "earthquake_last_posted_time": "200",
+        "earthquake_alert_progress": '{"watermark": 100, "completed": {"q": 100}, "pending": {"p": 300}}',
+    })
+    assert service._last_posted_time_ms == 200
+    assert not service.seen_event_ids
+    assert not service._pending
+
+
+def test_earthquake_at_window_start_remains_retryable():
+    service = _earthquake_service({}, False, True)
+    now = 1_800_000_000
+    cutoff = (now - service.time_window_minutes * 60) * 1000
+    quake = _quake("edge", cutoff)
+    with patch("modules.service_plugins.earthquake_service.datetime") as clock:
+        clock.now.return_value = datetime.fromtimestamp(now, timezone.utc)
+        assert _poll_quakes(service, _quake("expired", cutoff - 1), quake) == ["edge"]
+        assert _poll_quakes(service) == []
+        assert service._pending == {"edge": cutoff}
+        assert _poll_quakes(service, quake) == ["edge"]
+
+
+def test_earthquake_completed_ids_survive_seen_history_trim():
+    service = _earthquake_service({}, True, True)
+    now = int(time.time() * 1000)
+    quakes = [_quake("a", now), _quake("b", now)]
+    with patch("modules.service_plugins.earthquake_service.SEEN_IDS_MAX", 1):
+        assert _poll_quakes(service, *quakes) == ["a", "b"]
+        assert len(service.seen_event_ids) == 1
+        assert _poll_quakes(service, *quakes) == []
+
+
+def test_earthquake_snapshot_keeps_successes_from_boundary_through_gaps():
+    metadata = {}
+    service = _earthquake_service(metadata, True, True, False, True, False)
+    now = int(time.time() * 1000)
+    ids = ["past", "boundary", "first_gap", "later", "second_gap"]
+    quakes = [_quake(key, now - 4 + i) for i, key in enumerate(ids)]
+    assert _poll_quakes(service, *quakes) == ids
+
+    restored = _earthquake_service(metadata, True, True)
+    assert restored._last_posted_time_ms == now - 3
+    assert restored.seen_event_ids == {"boundary", "later"}
+    assert _poll_quakes(restored, *quakes) == ["first_gap", "second_gap"]
+    assert restored._last_posted_time_ms == now
