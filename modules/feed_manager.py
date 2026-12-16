@@ -22,6 +22,7 @@ from urllib.parse import urlparse
 import aiohttp
 import feedparser
 
+from modules.channel_retry import PartialSend, send_with_progress
 from modules.feed_filter_eval import (
     get_nested_value,
     item_passes_filter_config,
@@ -162,6 +163,7 @@ class FeedManager:
         self._process_queue_lock: Optional[asyncio.Lock] = None
         # Persisted across runs so per-feed send intervals are respected without sleeping under the lock
         self._feed_last_send: dict[int, float] = {}
+        self._send_progress: dict[int, PartialSend] = {}
         self._send_failures: dict[int, tuple[str, str]] = {}
         self._pending_completions: OrderedDict[int, sqlite3.Row] = OrderedDict()
 
@@ -837,6 +839,12 @@ class FeedManager:
         """Take one message per ready feed per round, in priority order."""
         with self.bot.db_manager.connection() as conn:
             conn.row_factory = sqlite3.Row
+            # A row may still be queued even if it is cooling down or outside this batch.
+            for queue_id in list(self._send_progress):
+                if not conn.execute(
+                    "SELECT 1 FROM feed_message_queue WHERE id = ? AND sent_at IS NULL", (queue_id,)
+                ).fetchone():
+                    del self._send_progress[queue_id]
             feeds = conn.execute("""
                 SELECT id AS feed_id, message_send_interval_seconds
                 FROM feed_subscriptions AS f
@@ -921,12 +929,20 @@ class FeedManager:
                 message_text = msg['message']
 
                 try:
-                    accepted = await self.bot.command_manager.send_channel_message(channel_name, message_text)
+                    outcome = await send_with_progress(
+                        self.bot.command_manager, self._send_progress, msg["id"], channel_name, message_text
+                    )
+                    accepted = outcome.ok
                 except Exception as e:
                     accepted = False
                     failure = ("other", str(e))
                 else:
-                    if not accepted:
+                    if outcome.partial:
+                        failure = (
+                            "channel",
+                            f"channel {channel_name} accepted {outcome.accepted_chunks} of {outcome.total_chunks} chunks",
+                        )
+                    elif not accepted:
                         failure = ("channel", f"Failed to send to channel {channel_name}")
 
                 self._feed_last_send[feed_id] = time.time()
@@ -936,7 +952,7 @@ class FeedManager:
                 elif self._send_failures.get(feed_id) != failure:
                     self._send_failures[feed_id] = failure
                     if failure[0] == "channel":
-                        self.logger.warning(f"Failed to send queued feed message to channel {channel_name}")
+                        self.logger.warning(f"Failed to send queued feed message: {failure[1]}")
                     else:
                         self.logger.error(f"Error sending queued feed message: {failure[1]}")
                     await asyncio.to_thread(self._record_feed_error, feed_id, *failure)

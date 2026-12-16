@@ -27,6 +27,7 @@ from apscheduler.triggers.cron import CronTrigger
 from apscheduler.triggers.date import DateTrigger
 
 from .. import alert_format
+from ..channel_retry import PartialSend, send_with_progress
 from ..commands.rain_command import (
     RainNotifyPhase,
     analyze_precip_nowcast,
@@ -250,6 +251,7 @@ class WeatherService(BaseServicePlugin):
 
         # Keep active deliveries separate so trimming the recent history cannot replay them.
         self._active_deliveries: set[str] = set()
+        self._alert_progress: dict[str, PartialSend] = {}
         self._alert_failures: dict[str, int] = {}
         self.seen_alert_ids: set[str] = set()
 
@@ -1072,6 +1074,9 @@ class WeatherService(BaseServicePlugin):
             self._alert_failures = {
                 key: count for key, count in self._alert_failures.items() if key in observed
             }
+            self._alert_progress = {
+                key: progress for key, progress in self._alert_progress.items() if key in observed
+            }
             await self._send_new_alerts(alerts)
 
             # Update last check time
@@ -1143,6 +1148,7 @@ class WeatherService(BaseServicePlugin):
         failures = self._alert_failures.get(alert_id, 0) + 1
         self._alert_failures[alert_id] = failures
         if failures == _MAX_ALERT_ATTEMPTS:
+            self._alert_progress.pop(alert_id, None)
             self.logger.warning("Giving up on weather alert %s after %s attempts", alert_id, failures)
 
     async def _send_new_alerts(self, alerts: list) -> None:
@@ -1157,22 +1163,24 @@ class WeatherService(BaseServicePlugin):
                     self.logger.debug("Not retrying weather alert %s with unreadable expiry", alert_id)
                     continue
                 if expires is not None and expires <= time.time():
+                    self._alert_progress.pop(alert_id, None)
                     continue
-                alert_text = await self._format_alert_compact(alert, include_details=True)
+                prior = self._alert_progress.get(alert_id)
+                alert_text = prior.text if prior else await self._format_alert_compact(alert, include_details=True)
                 # Formatting may wait for a shortened link.
                 if expires is not None and expires <= time.time():
+                    self._alert_progress.pop(alert_id, None)
                     continue
-                accepted = await self.bot.command_manager.send_channel_message(
-                    self.alerts_channel,
-                    alert_text,
-                    scope=self.get_mesh_flood_scope(),
+                outcome = await send_with_progress(
+                    self.bot.command_manager, self._alert_progress, alert_id,
+                    self.alerts_channel, alert_text, scope=self.get_mesh_flood_scope(),
                 )
             except Exception as e:
                 self.logger.error(f"Error sending weather alert: {e}")
                 self._record_alert_failure(alert_id)
                 continue
 
-            if accepted is True:
+            if outcome.ok is True:
                 self.seen_alert_ids.add(alert_id)
                 self._active_deliveries.add(alert_id)
                 self._alert_failures.pop(alert_id, None)
