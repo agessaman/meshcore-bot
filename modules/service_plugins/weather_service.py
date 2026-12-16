@@ -70,6 +70,8 @@ BLITZ_RECONNECT_MAX_SECONDS = 300.0
 BLITZ_STABLE_SESSION_SECONDS = 60.0
 BLITZ_CONNACK_TIMEOUT_SECONDS = 10.0
 
+_MAX_ALERT_ATTEMPTS = 3
+
 
 class ForecastPhase(Enum):
     STOPPED = auto()
@@ -246,7 +248,9 @@ class WeatherService(BaseServicePlugin):
         self.rain_nowcast_min_probability = self.bot.config.getint('Weather_Service', 'rain_nowcast_min_probability', fallback=50)
         self.rain_nowcast_cache_seconds = self.bot.config.getint('Weather_Service', 'rain_nowcast_cache_seconds', fallback=300)
 
-        # Track seen alerts to avoid duplicates
+        # Keep active deliveries separate so trimming the recent history cannot replay them.
+        self._active_deliveries: set[str] = set()
+        self._alert_failures: dict[str, int] = {}
         self.seen_alert_ids: set[str] = set()
 
         # Track last alert check time to only send new alerts
@@ -1001,7 +1005,9 @@ class WeatherService(BaseServicePlugin):
 
         Note: Open-Meteo doesn't provide weather alerts, so we use NOAA which is US-only.
         For international locations, alerts will not be available.
-        Only sends alerts that were issued since the last check.
+        Only sends alerts that were issued since the last check. An alert whose
+        send is not accepted is retried on later checks while it stays in the
+        feed and unexpired, up to ``_MAX_ALERT_ATTEMPTS`` attempts.
         """
         try:
             # Get current time for this check
@@ -1052,16 +1058,20 @@ class WeatherService(BaseServicePlugin):
 
             # Parse ATOM feed with full metadata extraction (same as wx_command)
             alerts = []
+            observed: set[str] = set()
             alertxml = await asyncio.to_thread(xml.dom.minidom.parseString, alert_text)
 
             for entry in alertxml.getElementsByTagName("entry"):
                 try:
-                    self._collect_alert_entry(entry, alerts, time_window_start, current_check_time)
+                    self._collect_alert_entry(entry, alerts, time_window_start, current_check_time, observed)
                 except Exception as e:
                     self.logger.debug(f"Error parsing alert entry: {e}")
                     continue
 
-            # Send new alerts with compact formatting
+            self._active_deliveries.intersection_update(observed)
+            self._alert_failures = {
+                key: count for key, count in self._alert_failures.items() if key in observed
+            }
             await self._send_new_alerts(alerts)
 
             # Update last check time
@@ -1074,8 +1084,10 @@ class WeatherService(BaseServicePlugin):
         except Exception as e:
             self.logger.error(f"Error checking weather alerts: {e}")
 
-    def _collect_alert_entry(self, entry: Any, alerts: list, time_window_start: float, current_check_time: float) -> None:
-        """Parse one ATOM alert entry and append it to ``alerts`` when it is unseen and issued inside the window."""
+    def _collect_alert_entry(
+        self, entry: Any, alerts: list, time_window_start: float, current_check_time: float, observed: set[str]
+    ) -> None:
+        """Collect each new or retryable alert once per poll."""
         # Get alert ID
         alert_id_elem = entry.getElementsByTagName("id")
         if not alert_id_elem or not alert_id_elem[0].childNodes:
@@ -1085,8 +1097,14 @@ class WeatherService(BaseServicePlugin):
             return
         alert_id: str = alert_id_value
 
-        # Skip if we've already seen this alert
-        if alert_id in self.seen_alert_ids:
+        if alert_id in observed:
+            return
+        if alert_id in self.seen_alert_ids or alert_id in self._active_deliveries:
+            observed.add(alert_id)
+            return
+        failures = self._alert_failures.get(alert_id, 0)
+        if failures >= _MAX_ALERT_ATTEMPTS:
+            observed.add(alert_id)
             return
 
         # Get entry updated timestamp (most reliable - when alert was last updated/issued)
@@ -1113,35 +1131,57 @@ class WeatherService(BaseServicePlugin):
             alert_issued_time = current_check_time
             self.logger.debug(f"Could not parse time for alert {alert_id}, using current time")
 
-        # Only include alerts issued since last check
-        if alert_issued_time >= time_window_start:
+        observed.add(alert_id)
+        # A failed send already qualified in an earlier poll.
+        if failures or alert_issued_time >= time_window_start:
             alerts.append(alert_dict)
-            self.seen_alert_ids.add(alert_id)
             self.logger.debug(f"New alert {alert_id} issued at {datetime.fromtimestamp(alert_issued_time)}")
         else:
-            # Alert is older than our window, mark as seen but don't send
-            self.seen_alert_ids.add(alert_id)
             self.logger.debug(f"Skipping old alert {alert_id} (issued {datetime.fromtimestamp(alert_issued_time)} before time window start {datetime.fromtimestamp(time_window_start)})")
+
+    def _record_alert_failure(self, alert_id: str) -> None:
+        failures = self._alert_failures.get(alert_id, 0) + 1
+        self._alert_failures[alert_id] = failures
+        if failures == _MAX_ALERT_ATTEMPTS:
+            self.logger.warning("Giving up on weather alert %s after %s attempts", alert_id, failures)
 
     async def _send_new_alerts(self, alerts: list) -> None:
         """Send each new alert to the alerts channel, two seconds apart."""
         for alert in alerts:
+            alert_id = alert["id"]
             try:
-                # Format alert using compact formatter (same as wx_command)
+                expiry = alert.get("expires", "")
+                expires = self._parse_iso_time(expiry)
+                # Title text can lack a year or time zone. Avoid guessing on retries.
+                if expiry and expires is None and alert_id in self._alert_failures:
+                    self.logger.debug("Not retrying weather alert %s with unreadable expiry", alert_id)
+                    continue
+                if expires is not None and expires <= time.time():
+                    continue
                 alert_text = await self._format_alert_compact(alert, include_details=True)
-
-                await self.bot.command_manager.send_channel_message(
+                # Formatting may wait for a shortened link.
+                if expires is not None and expires <= time.time():
+                    continue
+                accepted = await self.bot.command_manager.send_channel_message(
                     self.alerts_channel,
                     alert_text,
                     scope=self.get_mesh_flood_scope(),
                 )
-                self.logger.info(f"Weather alert sent: {alert.get('title', 'Unknown')}")
-
-                # Small delay between alerts
-                await asyncio.sleep(2)
-
             except Exception as e:
                 self.logger.error(f"Error sending weather alert: {e}")
+                self._record_alert_failure(alert_id)
+                continue
+
+            if accepted is True:
+                self.seen_alert_ids.add(alert_id)
+                self._active_deliveries.add(alert_id)
+                self._alert_failures.pop(alert_id, None)
+                self.logger.info(f"Weather alert sent: {alert.get('title', 'Unknown')}")
+            else:
+                self.logger.warning("Weather alert send declined: %s", alert_id)
+                self._record_alert_failure(alert_id)
+
+            await asyncio.sleep(2)
 
     async def _poll_rain_nowcast_loop(self) -> None:
         """Background task: poll for incoming rain and push a heads-up once per episode."""
