@@ -15,7 +15,7 @@
 # step ahead of a usable piwheels wheel:
 #
 #     brotli   PyPI 1.2.0   piwheels 1.1.0 (working)
-#     ephem    PyPI 4.2.1   piwheels 4.2
+#     ephem    PyPI 4.2.1   piwheels 4.2 (4.2.1 has cp313 and cp39 wheels, none for cp311)
 #
 # Trixie / CPython 3.13 still needs the brotli pin. piwheels lists a
 # brotli-1.2.0-cp313-*-linux_armv6l.whl on archive1.piwheels.org, but that URL
@@ -63,4 +63,4 @@
 # trixie = cp313), so this skew can differ across OS versions.
 
 brotli <= 1.1.0
-ephem <= 4.2.1
+ephem <= 4.2
