@@ -11,6 +11,7 @@ from unittest.mock import AsyncMock, MagicMock, Mock, patch
 
 import pytest
 
+from modules.command_manager import ChannelSendOutcome
 from modules.db_manager import DBManager
 from modules.feed_manager import FeedManager
 
@@ -616,7 +617,7 @@ class TestQueueAndProcessMessageQueue:
         fm = fm_with_db
         bot = fm.bot
         bot.command_manager = MagicMock()
-        bot.command_manager.send_channel_message = AsyncMock(return_value=True)
+        bot.command_manager.send_channel_message_outcome = AsyncMock(return_value=ChannelSendOutcome(1, 1))
 
         with bot.db_manager.connection() as conn:
             conn.execute(
@@ -633,7 +634,7 @@ class TestQueueAndProcessMessageQueue:
 
         await fm.process_message_queue()
 
-        bot.command_manager.send_channel_message.assert_awaited_once_with("#news", "queued body")
+        bot.command_manager.send_channel_message_outcome.assert_awaited_once_with("#news", "queued body", scope=None, start_chunk=0)
 
         with bot.db_manager.connection() as conn:
             sent = conn.execute(
@@ -679,7 +680,7 @@ async def test_accepted_but_uncommitted_delivery_warns_and_observes_cooldown(fm_
         conn.execute("""INSERT INTO feed_message_queue (feed_id, channel_name, message, item_id)
                         VALUES (1, 'general', 'post', 'a')""")
         conn.commit()
-    send = fm.bot.command_manager.send_channel_message = AsyncMock(return_value=True)
+    send = fm.bot.command_manager.send_channel_message_outcome = AsyncMock(return_value=ChannelSendOutcome(1, 1))
     with patch.object(fm, "_insert_feed_activity", side_effect=sqlite3.OperationalError("busy")):
         await fm.process_message_queue()
         await fm.process_message_queue()
@@ -697,7 +698,7 @@ async def test_completion_retries_without_resending(fm_with_db, deleted):
     with db.connection() as conn, conn:
         conn.execute("""INSERT INTO feed_message_queue (feed_id, channel_name, message, item_id)
                         VALUES (1, 'general', 'post', 'a')""")
-    send = fm.bot.command_manager.send_channel_message = AsyncMock(return_value=True)
+    send = fm.bot.command_manager.send_channel_message_outcome = AsyncMock(return_value=ChannelSendOutcome(1, 1))
     with patch("modules.feed_manager.time.time") as clock:
         with patch.object(fm, "_complete_delivery", side_effect=sqlite3.OperationalError("busy")) as complete:
             for clock.return_value in (1000, 1100, 1200):
@@ -724,7 +725,7 @@ async def test_failed_completions_rotate_between_polls(fm_with_db):
     with db.connection() as conn, conn:
         conn.executemany("""INSERT INTO feed_message_queue (feed_id, channel_name, message, item_id)
                             VALUES (?, 'general', ?, ?)""", [(1, "first", "a"), (2, "second", "b")])
-    send = fm.bot.command_manager.send_channel_message = AsyncMock(return_value=True)
+    send = fm.bot.command_manager.send_channel_message_outcome = AsyncMock(return_value=ChannelSendOutcome(1, 1))
     with patch.object(fm, "_complete_delivery", side_effect=sqlite3.OperationalError("busy")) as complete:
         await fm.process_message_queue()
         complete.reset_mock()
@@ -744,7 +745,7 @@ async def test_pending_completion_does_not_block_ready_messages(fm_with_db):
         conn.execute("UPDATE feed_subscriptions SET message_send_interval_seconds = 10")
         conn.executemany("""INSERT INTO feed_message_queue (feed_id, channel_name, message, item_id)
                             VALUES (?, 'general', ?, ?)""", [(1, "first", "a"), (1, "next", "b"), (2, "other", "c")])
-    send = fm.bot.command_manager.send_channel_message = AsyncMock(return_value=True)
+    send = fm.bot.command_manager.send_channel_message_outcome = AsyncMock(return_value=ChannelSendOutcome(1, 1))
     complete = fm._complete_delivery
 
     def fail_first(row):
@@ -771,8 +772,11 @@ async def test_failed_send_backoff_and_recovery(fm_with_db, interval):
         conn.executemany("""INSERT INTO feed_message_queue (feed_id, channel_name, message, item_id)
                             VALUES (1, 'general', ?, ?)""", [("first", "a"), ("next", "b")])
     fm.logger = MagicMock()
-    send = fm.bot.command_manager.send_channel_message = AsyncMock(
-        side_effect=[False, False, RuntimeError("offline"), RuntimeError("offline"), True, False, True]
+    send = fm.bot.command_manager.send_channel_message_outcome = AsyncMock(
+        side_effect=[
+            ChannelSendOutcome(0, 1), ChannelSendOutcome(0, 1), RuntimeError("offline"), RuntimeError("offline"),
+            ChannelSendOutcome(1, 1), ChannelSendOutcome(0, 1), ChannelSendOutcome(1, 1),
+        ]
     )
     delay = max(interval, 30)
     with patch("modules.feed_manager.time.time", return_value=1000) as clock:
@@ -796,6 +800,45 @@ async def test_failed_send_backoff_and_recovery(fm_with_db, interval):
         assert conn.execute("SELECT count(sent_at) FROM feed_message_queue").fetchone()[0] == 2
 
 
+@pytest.mark.parametrize("change", [None, "text", "budget", "channel", "deleted"])
+async def test_feed_partial_retry(fm_with_db, change):
+    fm = fm_with_db
+    db = fm.bot.db_manager
+    _seed_feed_subscription(db)
+    with db.connection() as conn, conn:
+        conn.execute("UPDATE feed_subscriptions SET message_send_interval_seconds = 0")
+        conn.execute("""INSERT INTO feed_message_queue (feed_id, channel_name, message, item_id)
+                        VALUES (1, 'general', 'post', 'a')""")
+    manager = fm.bot.command_manager
+    manager.channel_body_budget.return_value = 140
+    send = manager.send_channel_message_outcome = AsyncMock(
+        side_effect=[ChannelSendOutcome(2, 4), RuntimeError("offline"), ChannelSendOutcome(4, 4)]
+    )
+    with patch("modules.feed_manager.time.time", return_value=1000) as clock:
+        await fm.process_message_queue()
+        await fm.process_message_queue()
+        assert send.await_count == 1
+        with db.connection() as conn, conn:
+            assert "accepted 2 of 4 chunks" in conn.execute("SELECT error_message FROM feed_errors").fetchone()[0]
+            if change == "text":
+                conn.execute("UPDATE feed_message_queue SET message = 'edited'")
+            elif change == "channel":
+                conn.execute("UPDATE feed_message_queue SET channel_name = 'news'")
+            elif change == "budget":
+                manager.channel_body_budget.return_value = 130
+            elif change == "deleted":
+                conn.execute("DELETE FROM feed_message_queue")
+        for clock.return_value in (1030, 1060):
+            await fm.process_message_queue()
+    assert not fm._send_progress
+    if change == "deleted":
+        send.assert_awaited_once()
+    else:
+        start = 0 if change else 2
+        assert [c.kwargs["start_chunk"] for c in send.await_args_list] == [0, start, start]
+        assert [c.args[1] for c in send.await_args_list] == ["post"] + ["edited" if change == "text" else "post"] * 2
+
+
 async def test_accepted_delivery_for_a_vanished_row_warns(fm_with_db):
     fm = fm_with_db
     db = fm.bot.db_manager
@@ -805,14 +848,14 @@ async def test_accepted_delivery_for_a_vanished_row_warns(fm_with_db):
                         VALUES (1, 'general', 'post', 'a')""")
         conn.commit()
 
-    async def send_while_row_is_deleted(*_args):
+    async def send_while_row_is_deleted(*_args, **_kwargs):
         # The subscription is deleted mid-send and its queue row cascades away.
         with db.connection() as conn:
             conn.execute("DELETE FROM feed_message_queue")
             conn.commit()
-        return True
+        return ChannelSendOutcome(1, 1)
 
-    fm.bot.command_manager.send_channel_message = AsyncMock(side_effect=send_while_row_is_deleted)
+    fm.bot.command_manager.send_channel_message_outcome = AsyncMock(side_effect=send_while_row_is_deleted)
     fm.logger = MagicMock()
     await fm.process_message_queue()
     warnings = [call.args[0] for call in fm.logger.warning.call_args_list]
@@ -833,7 +876,7 @@ async def test_priority_backlog_cannot_hide_another_due_feed(fm_with_db, cooling
         conn.commit()
     if cooling:
         fm._feed_last_send[1] = 1000
-    send = fm.bot.command_manager.send_channel_message = AsyncMock(return_value=True)
+    send = fm.bot.command_manager.send_channel_message_outcome = AsyncMock(return_value=ChannelSendOutcome(1, 1))
     with patch("modules.feed_manager.time.time", return_value=1000), patch.object(
         fm, "_delivery_due", wraps=fm._delivery_due
     ) as due:

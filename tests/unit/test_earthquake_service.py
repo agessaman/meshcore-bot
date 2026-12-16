@@ -9,6 +9,8 @@ from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 
+from modules.command_manager import ChannelSendOutcome
+
 
 def _quake(event_id, timestamp, url=""):
     return {"id": event_id, "properties": {"time": timestamp, "place": event_id, "url": url}}
@@ -24,7 +26,16 @@ def _earthquake_service(metadata, *results):
     else:
         bot.db_manager.get_metadata.side_effect = metadata.get
         bot.db_manager.set_metadata.side_effect = metadata.__setitem__
-    bot.command_manager.send_channel_message = AsyncMock(side_effect=results)
+    replies = iter(results)
+
+    async def send_main(*args, **kwargs):
+        result = next(replies)
+        if isinstance(result, Exception):
+            raise result
+        return ChannelSendOutcome(int(result), 1) if isinstance(result, bool) else result
+
+    bot.command_manager.send_channel_message_outcome = AsyncMock(side_effect=send_main)
+    bot.command_manager.send_channel_message = AsyncMock(side_effect=replies)
     with patch("requests.Session"):
         service = EarthquakeService(bot)
     service._format_quake = lambda quake: quake["id"]
@@ -33,10 +44,13 @@ def _earthquake_service(metadata, *results):
 
 def _poll_quakes(service, *features):
     service._session.get.return_value.json.return_value = {"features": features}
-    send = service.bot.command_manager.send_channel_message
-    send.reset_mock()
+    manager = service.bot.command_manager
+    manager.reset_mock()
     asyncio.run(service._check_earthquakes())
-    return [call.args[1] for call in send.await_args_list]
+    return [
+        call.args[1] for call in manager.mock_calls
+        if call[0] in ("send_channel_message_outcome", "send_channel_message")
+    ]
 
 
 def test_earthquake_link_follows_the_alert_past_the_reply_limiter():
@@ -44,7 +58,7 @@ def test_earthquake_link_follows_the_alert_past_the_reply_limiter():
     url = "https://example.invalid/q1"
     assert _poll_quakes(service, _quake("q1", int(time.time() * 1000), url)) == ["q1", url]
     calls = service.bot.command_manager.send_channel_message.await_args_list
-    assert calls[1].kwargs.get("skip_user_rate_limit") is True
+    assert calls[0].kwargs.get("skip_user_rate_limit") is True
 
 
 @pytest.mark.parametrize("failure", [False, RuntimeError("offline")])
@@ -192,3 +206,31 @@ def test_earthquake_snapshot_keeps_successes_from_boundary_through_gaps():
     assert restored.seen_event_ids == {"boundary", "later"}
     assert _poll_quakes(restored, *quakes) == ["first_gap", "second_gap"]
     assert restored._last_posted_time_ms == now
+
+
+def test_partial_quake_reuses_text_and_progress_after_exception():
+    metadata = {}
+    service = _earthquake_service(metadata, ChannelSendOutcome(2, 4), RuntimeError("offline"), ChannelSendOutcome(4, 4))
+    quake = _quake("q", int(time.time() * 1000))
+    service._format_quake = MagicMock(side_effect=["original", "changed"])
+    send = service.bot.command_manager.send_channel_message_outcome
+    for start in (0, 2, 2):
+        assert _poll_quakes(service, quake) == ["original"]
+        assert send.await_args.kwargs["start_chunk"] == start
+        assert "original" not in metadata["earthquake_alert_progress"]
+    service._format_quake.assert_called_once()
+    assert not service._alert_progress
+    assert not service._pending
+    assert service.seen_event_ids == {"q"}
+
+
+def test_partial_quake_expires_from_pending():
+    service = _earthquake_service({}, ChannelSendOutcome(1, 2))
+    now = int(time.time())
+    assert _poll_quakes(service, _quake("q", now * 1000)) == ["q"]
+    assert "q" in service._alert_progress
+    with patch("modules.service_plugins.earthquake_service.datetime") as clock:
+        clock.now.return_value = datetime.fromtimestamp(now + service.time_window_minutes * 60 + 1, timezone.utc)
+        assert _poll_quakes(service) == []
+    assert not service._pending
+    assert not service._alert_progress

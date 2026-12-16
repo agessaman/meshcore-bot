@@ -13,6 +13,7 @@ from typing import Any, Optional
 
 import requests
 
+from ..channel_retry import PartialSend, send_with_progress
 from .base_service import BaseServicePlugin
 
 # California bounding box defaults (decimal degrees)
@@ -139,6 +140,7 @@ class EarthquakeService(BaseServicePlugin):
         self._poll_task: Optional[asyncio.Task] = None
         self._last_posted_time_ms: int = self._load_last_posted_time_ms()
         self._completed: dict[str, int] = {}
+        self._alert_progress: dict[str, PartialSend] = {}
         self._pending: dict[str, int] = {}
         self._load_progress()
         self.seen_event_ids: set[str] = set(self._completed)
@@ -248,6 +250,7 @@ class EarthquakeService(BaseServicePlugin):
             if timestamp < cutoff:
                 self.logger.warning("Giving up on expired earthquake alert: %s", event_id)
                 del self._pending[event_id]
+                self._alert_progress.pop(event_id, None)
                 changed = True
 
         # Legacy timestamps have no IDs, so their entire millisecond stays closed.
@@ -280,12 +283,15 @@ class EarthquakeService(BaseServicePlugin):
     async def _send_alert(self, quake: dict) -> _Outcome:
         event_id = quake["id"]
         try:
-            text = self._format_quake(quake)
+            prior = self._alert_progress.get(event_id)
+            text = prior.text if prior else self._format_quake(quake)
             if not text:
                 return _Outcome.SKIPPED
-            if not await self.bot.command_manager.send_channel_message(
-                self.channel, text, scope=self.get_mesh_flood_scope()
-            ):
+            outcome = await send_with_progress(
+                self.bot.command_manager, self._alert_progress, event_id,
+                self.channel, text, scope=self.get_mesh_flood_scope(),
+            )
+            if not outcome.ok:
                 self.logger.warning("Earthquake alert not accepted: %s", event_id)
                 return _Outcome.FAILED
         except Exception as e:
