@@ -28,6 +28,7 @@ from apscheduler.triggers.date import DateTrigger
 
 from .. import alert_format
 from ..commands.rain_command import (
+    RainNotifyPhase,
     analyze_precip_nowcast,
     decide_rain_notification,
     episode_probability_temp,
@@ -267,10 +268,9 @@ class WeatherService(BaseServicePlugin):
         self._forecast_cycle = ForecastCycle()
         self._running = False
 
-        # Rain nowcast episode state (dedup): which notice has fired for the
-        # current rain episode, and the last-push timestamps (cooldown backstop).
-        self._rain_start_announced = False
-        self._rain_end_announced = False
+        # Rain nowcast episode phase (dedup) and last-push timestamps. The
+        # timestamps are a cooldown backstop and survive a dry clear.
+        self._rain_notify_phase = RainNotifyPhase.ARMED
         self._last_rain_start_time: Optional[float] = None
         self._last_rain_end_time: Optional[float] = None
         # "City, ST" / "City, Country" for the proactive push (cached separately
@@ -1240,19 +1240,18 @@ class WeatherService(BaseServicePlugin):
 
             prob, temp_f = episode_probability_temp(series, result)
             # Probability gate: skip a low-confidence "incoming" alert, and leave
-            # the announced flag unset so it can still fire if confidence rises.
+            # the phase unchanged so it can still fire if confidence rises.
             if result.state == "dry_incoming" and prob is not None and prob < self.rain_nowcast_min_probability:
                 return
 
             now_ts = time.time()
             since_start = None if self._last_rain_start_time is None else (now_ts - self._last_rain_start_time)
             since_end = None if self._last_rain_end_time is None else (now_ts - self._last_rain_end_time)
-            kind, self._rain_start_announced, self._rain_end_announced = decide_rain_notification(
+            kind, self._rain_notify_phase = decide_rain_notification(
                 result.state,
                 result.minutes,
                 lead_minutes=self.rain_nowcast_lead_minutes,
-                start_announced=self._rain_start_announced,
-                end_announced=self._rain_end_announced,
+                phase=self._rain_notify_phase,
                 seconds_since_last_start=since_start,
                 seconds_since_last_end=since_end,
                 renotify_minutes=self.rain_nowcast_renotify_minutes,

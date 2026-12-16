@@ -18,6 +18,8 @@ semantic versioning.
 - Feed delivery records the sent time and activity together. Ready feeds take turns so one backlog cannot fill the batch. Migration 26 indexes pending messages by feed to skip delayed backlogs.
 - Failed config reloads now identify components that could not roll back and tell the operator when a restart is needed.
 - Service health checks reserve one restart per service and cancel pending restarts during shutdown.
+- A transport reconnect canceled before it started no longer leaves the bot stuck, ignoring every later disconnect. The pending reconnect task is now kept alive until it finishes.
+- An earthquake alert the radio does not accept is retried on later polls while the quake is inside `time_window_minutes`, instead of counting as posted. A newer quake's success no longer moves the saved high-water time past an older failure, quakes with the same timestamp are each posted once, and a failed link message no longer re-sends the alert. Retry progress survives a restart.
 - A weather alert the radio does not accept, or whose send fails, is retried on later checks instead of being marked seen. Retries stop after three attempts, once the alert expires, or when it leaves the NWS feed, and only accepted alerts count as delivered, so trimming the seen-alert history can no longer re-send one that is still active.
 
 ## [1.3.0] - 2026-12-06
