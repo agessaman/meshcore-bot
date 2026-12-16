@@ -12,6 +12,7 @@ semantic versioning.
 
 ### Fixed
 
+- Packet capture now reconnects each MQTT broker once when JWT renewal and the watchdog overlap. Late callbacks from a previous connection no longer change broker status.
 - Admin commands now recognize DM senders added to the radio's contacts after startup. Admins on cooldown now see the remaining wait time instead of an access denial ([#421](https://github.com/agessaman/meshcore-bot/issues/421)).
 - Daily forecasts ignore duplicate and superseded retries. An older fetch can no longer cancel a newer forecast's retry.
 - Late radio trial results no longer change the failure count after an outage clears. A reconnect stops if shutdown begins while the previous link is closing.
