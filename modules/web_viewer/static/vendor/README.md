@@ -10,14 +10,14 @@ The versions are pinned in `scripts/web-vendor/package.json` and its lockfile, a
 | `bootstrap` | 5.3.9 | MIT | `vendor/bootstrap/` |
 | `@fortawesome/fontawesome-free` | 7.3.1 | (CC-BY-4.0 AND OFL-1.1 AND MIT) | `vendor/fontawesome/` |
 | `socket.io-client` | 4.8.4 | MIT | `vendor/socket.io/` |
-| `chart.js` | 4.6.1 | MIT | `vendor/chart.js/` |
+| `chart.js` | 4.6.3 | MIT | `vendor/chart.js/` |
 | `leaflet` | 1.9.4 | BSD-2-Clause | `vendor/leaflet/` |
-| `maplibre-gl` | 6.17.0 | BSD-3-Clause | `vendor/maplibre-gl/` |
+| `maplibre-gl` | 6.22.0 | BSD-3-Clause | `vendor/maplibre-gl/` |
 | `@maplibre/maplibre-gl-leaflet` | 0.1.4 | ISC | `vendor/maplibre-gl-leaflet/` |
-| `vis-network` | 10.1.5 | (Apache-2.0 OR MIT) | `vendor/vis-network/` |
-| `js-sha256` | 1.0.0 | MIT | `vendor/js-sha256/` |
-| `@fontsource-variable/dm-sans` | 5.3.0 | OFL-1.1 | `fonts/` |
-| `@fontsource-variable/outfit` | 5.3.0 | OFL-1.1 | `fonts/` |
+| `vis-network` | 10.1.7 | (Apache-2.0 OR MIT) | `vendor/vis-network/` |
+| `js-sha256` | 1.1.0 | MIT | `vendor/js-sha256/` |
+| `@fontsource-variable/dm-sans` | 5.3.1 | OFL-1.1 | `fonts/` |
+| `@fontsource-variable/outfit` | 5.3.1 | OFL-1.1 | `fonts/` |
 <!-- vendor-table:end -->
 
 ## Upgrading
