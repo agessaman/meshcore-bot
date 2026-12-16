@@ -18,6 +18,7 @@ semantic versioning.
 - Feed delivery records the sent time and activity together. Ready feeds take turns so one backlog cannot fill the batch. Migration 26 indexes pending messages by feed to skip delayed backlogs.
 - Failed config reloads now identify components that could not roll back and tell the operator when a restart is needed.
 - Service health checks reserve one restart per service and cancel pending restarts during shutdown.
+- A transport reconnect canceled before it started no longer leaves the bot stuck, ignoring every later disconnect. The pending reconnect task is now kept alive until it finishes.
 
 ## [1.3.0] - 2026-12-06
 
