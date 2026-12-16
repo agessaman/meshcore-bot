@@ -12,6 +12,7 @@ semantic versioning.
 
 ### Fixed
 
+- Feed posts, weather alerts, and earthquake alerts now resume interrupted sends without repeating chunks the radio already accepted.
 - Database restores now log each phase, identify pending and recovery files, and explain how to recover if rollback fails.
 - Admin commands now recognize DM senders added to the radio's contacts after startup. Admins on cooldown now see the remaining wait time instead of an access denial ([#421](https://github.com/agessaman/meshcore-bot/issues/421)).
 - Daily forecasts ignore duplicate and superseded retries. An older fetch can no longer cancel a newer forecast's retry.

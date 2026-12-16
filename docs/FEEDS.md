@@ -386,6 +386,8 @@ Messages are queued and sent at configured intervals to prevent rate limiting:
 
 Feed delivery is at least once. If the radio declines a message or the send fails, the bot keeps the message queued and waits at least 30 seconds before trying that feed again. Longer feed intervals still apply. Failed sends are never silently dropped.
 
+Retries resume after the last accepted chunk while the message and split stay unchanged, but a restart loses that progress and sends the message from the beginning.
+
 Once the radio accepts a message, the bot retries any failed database write without sending the message again. If the bot crashes after acceptance but before the database commit, that item may be sent again on restart.
 
 ## Deduplication
