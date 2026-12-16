@@ -729,9 +729,11 @@ class TestTransportReconnect:
         await bot._schedule_transport_reconnect("tcp_disconnect")
         task = bot._transport_reconnect_task
         assert task is not None
-        task.cancel()
-        with pytest.raises(asyncio.CancelledError):
-            await task
+        with patch.object(asyncio.get_running_loop(), "call_exception_handler") as callback_error:
+            task.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await task
+            callback_error.assert_not_called()
         bot._attempt_reconnect.assert_not_awaited()
         assert bot._recovery_phase is RecoveryPhase.IDLE
         assert bot._transport_reconnect_task is None
@@ -742,6 +744,37 @@ class TestTransportReconnect:
         await retry
         bot._attempt_reconnect.assert_awaited_once()
         assert bot._transport_reconnect_task is None
+        assert bot._recovery_phase is RecoveryPhase.IDLE
+
+    @pytest.mark.parametrize("reason", ["shutdown", "replacement"])
+    async def test_queued_reconnect_becomes_obsolete(self, tmp_path, reason):
+        bot = self._make_bot(tmp_path)
+        bot.meshcore = MagicMock()
+        bot._attempt_reconnect = AsyncMock(return_value=True)
+        await bot._schedule_transport_reconnect("tcp_disconnect")
+        task = bot._transport_reconnect_task
+        if reason == "shutdown":
+            bot._shutdown_event.set()
+        else:
+            bot.meshcore = MagicMock(is_connected=True)
+
+        await task
+        bot._attempt_reconnect.assert_not_awaited()
+        assert bot._transport_reconnect_task is None
+        assert bot._recovery_phase is RecoveryPhase.IDLE
+
+    async def test_shutdown_during_reconnect_is_not_reported_as_failure(self, tmp_path):
+        bot = self._make_bot(tmp_path)
+
+        async def stop_during_attempt():
+            bot._shutdown_event.set()
+            return False
+
+        bot._attempt_reconnect = stop_during_attempt
+        with patch.object(bot.logger, "error") as error:
+            await bot._schedule_transport_reconnect("tcp_disconnect")
+            await bot._transport_reconnect_task
+        error.assert_not_called()
         assert bot._recovery_phase is RecoveryPhase.IDLE
 
     async def test_reconnect_failure_is_retrieved_and_logged(self, tmp_path):

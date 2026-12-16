@@ -331,6 +331,7 @@ async def test_alert_failed_send_retries_outside_issue_window(alert_poll, failur
     assert call("Weather alert sent: Test Warning") not in mock_logger.info.call_args_list
     assert sleep.await_count == int(failure is False)
     await poll("a", "old")
+    assert not service._alert_failures
     await poll("a")
     assert [args.args[1] for args in send.await_args_list] == ["a", "a"]
     assert service.seen_alert_ids == {"a"}
@@ -377,6 +378,7 @@ async def test_alert_retry_requires_active_unexpired_entry(alert_poll):
     await poll("expired", "gone", expires="2026-06-27T10:03:00Z")
     await poll("expired", expires="2026-06-27T10:03:00Z")
     assert send.await_count == 2
+    assert service._format_alert_compact.await_count == 2
     assert not service.seen_alert_ids
 
 
@@ -410,3 +412,42 @@ async def test_alert_retry_without_iso_expiry(alert_poll, expiry, attempts):
     await poll("a", expires=expiry)
     await poll("a", expires=expiry)
     assert send.await_count == attempts
+
+
+@pytest.mark.asyncio
+async def test_alert_expires_during_formatting(alert_poll):
+    from modules.service_plugins import weather_service
+
+    service, poll, send, sleep = alert_poll
+
+    async def format_alert(alert, **kwargs):
+        weather_service.time.time.return_value += 61
+        return alert["id"]
+
+    service._format_alert_compact.side_effect = format_alert
+    await poll("a", expires="2026-06-27T10:02:00Z")
+    service._format_alert_compact.assert_awaited_once()
+    send.assert_not_awaited()
+    sleep.assert_not_awaited()
+    assert not service.seen_alert_ids
+    assert not service._alert_failures
+
+
+@pytest.mark.asyncio
+async def test_alert_absence_clears_active_state_but_preserves_history(alert_poll):
+    service, poll, send, _ = alert_poll
+    send.side_effect = [True, False]
+    await poll("sent", "failed")
+    await poll()
+    assert not service._active_deliveries
+    assert not service._alert_failures
+    await poll("sent", updated="")
+    assert send.await_count == 2
+
+
+@pytest.mark.asyncio
+async def test_alert_issued_at_previous_check_is_included(alert_poll):
+    _, poll, send, _ = alert_poll
+    await poll()
+    await poll("edge", updated="2026-06-27T10:01:00Z")
+    send.assert_awaited_once()
