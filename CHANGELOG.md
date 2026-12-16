@@ -21,6 +21,7 @@ semantic versioning.
 - A transport reconnect canceled before it started no longer leaves the bot stuck, ignoring every later disconnect. The pending reconnect task is now kept alive until it finishes.
 - An earthquake alert the radio does not accept is retried on later polls while the quake is inside `time_window_minutes`, instead of counting as posted. A newer quake's success no longer moves the saved high-water time past an older failure, quakes with the same timestamp are each posted once, and a failed link message no longer re-sends the alert. Retry progress survives a restart.
 - A weather alert the radio does not accept, or whose send fails, is retried on later checks instead of being marked seen. Retries stop after three attempts, once the alert expires, or when it leaves the NWS feed, and only accepted alerts count as delivered, so trimming the seen-alert history can no longer re-send one that is still active.
+- Feeds back off after failed sends, suppress repeated errors, and retry database writes without resending accepted messages during the same run.
 
 ## [1.3.0] - 2026-12-06
 

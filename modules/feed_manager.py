@@ -12,6 +12,7 @@ import json
 import os
 import sqlite3
 import time
+from collections import OrderedDict
 from datetime import datetime, timezone
 from itertools import islice
 from pathlib import Path
@@ -73,6 +74,10 @@ def _useful_feed_content_type(content_type: str, feed_type: str) -> bool:
             or media_type.endswith('+xml')
         )
     return media_type in {'application/json', 'text/json'} or media_type.endswith('+json')
+
+
+# Minimum wait before a feed retries after a declined or failed send.
+FAILED_SEND_BACKOFF_SECONDS = 30
 
 
 class FeedManager:
@@ -157,6 +162,8 @@ class FeedManager:
         self._process_queue_lock: Optional[asyncio.Lock] = None
         # Persisted across runs so per-feed send intervals are respected without sleeping under the lock
         self._feed_last_send: dict[int, float] = {}
+        self._send_failures: dict[int, tuple[str, str]] = {}
+        self._pending_completions: OrderedDict[int, sqlite3.Row] = OrderedDict()
 
         self.logger.info("FeedManager initialized")
 
@@ -822,6 +829,8 @@ class FeedManager:
     def _delivery_due(self, msg: sqlite3.Row, now: float) -> bool:
         last = self._feed_last_send.get(msg["feed_id"])
         interval = msg["message_send_interval_seconds"] or self.default_send_interval
+        if msg["feed_id"] in self._send_failures:
+            interval = max(interval, FAILED_SEND_BACKOFF_SECONDS)
         return last is None or now - last >= interval
 
     def _select_due_messages(self, now: float, limit: int = 100) -> list[sqlite3.Row]:
@@ -839,15 +848,15 @@ class FeedManager:
                 if not self._delivery_due(feed, now):
                     continue
                 # The partial index supplies the order. Each cursor is lazy,
-                # so the merge reads only a head per feed plus one batch.
+                # so pending completions can be skipped before counting the batch.
                 rows = conn.execute("""
                     SELECT id, feed_id, channel_name, message, item_id, item_title,
                            priority, queued_at, ? AS message_send_interval_seconds
                     FROM feed_message_queue
                     WHERE feed_id = ? AND sent_at IS NULL
-                    ORDER BY priority DESC, queued_at, id LIMIT ?
-                """, (feed["message_send_interval_seconds"], feed["feed_id"], limit))
-                streams.append(enumerate(rows))
+                    ORDER BY priority DESC, queued_at, id
+                """, (feed["message_send_interval_seconds"], feed["feed_id"]))
+                streams.append(enumerate(row for row in rows if row["id"] not in self._pending_completions))
 
             def order(entry):
                 round_number, row = entry
@@ -866,9 +875,41 @@ class FeedManager:
         async with self._process_queue_lock:
             await self._process_message_queue_inner()
 
+    async def _finish_accepted_message(self, msg: sqlite3.Row) -> bool:
+        """Retry only the database write until the row is sent or gone."""
+        queue_id = msg["id"]
+        retry = queue_id in self._pending_completions
+        self._pending_completions[queue_id] = msg
+        try:
+            updated = await asyncio.to_thread(self._complete_delivery, msg)
+        except Exception as e:
+            if not retry:
+                warning = f"Feed message {queue_id} accepted but completion failed. Retry may duplicate it after restart: {e}"
+                self.logger.error(warning)
+                await asyncio.to_thread(self._record_feed_error, msg["feed_id"], "other", warning)
+            return False
+
+        del self._pending_completions[queue_id]
+        if updated:
+            title = msg["item_title"] or ""
+            self.logger.debug(f"Sent queued feed message to {msg['channel_name']}: {title[:50]}")
+        else:
+            self.logger.warning(
+                f"Feed message {queue_id} accepted but no longer queued; "
+                "it was not recorded as sent"
+            )
+        return True
+
     async def _process_message_queue_inner(self):
         """Body of process_message_queue (runs under _process_queue_lock)."""
         try:
+            # Stop after one failed retry to limit lock waits. Rotate it behind other rows.
+            while self._pending_completions:
+                pending = next(iter(self._pending_completions.values()))
+                if not await self._finish_accepted_message(pending):
+                    self._pending_completions.move_to_end(pending["id"])
+                    break
+
             # Open and close SQLite on the worker before awaiting radio I/O.
             messages = await asyncio.to_thread(self._select_due_messages, time.time())
             for msg in messages:
@@ -878,36 +919,27 @@ class FeedManager:
                 feed_id = msg['feed_id']
                 channel_name = msg['channel_name']
                 message_text = msg['message']
-                item_title = msg['item_title'] or ''
 
                 try:
                     accepted = await self.bot.command_manager.send_channel_message(channel_name, message_text)
                 except Exception as e:
-                    self.logger.error(f"Error sending queued feed message: {e}")
-                    self._record_feed_error(feed_id, 'other', str(e))
-                    continue
+                    accepted = False
+                    failure = ("other", str(e))
+                else:
+                    if not accepted:
+                        failure = ("channel", f"Failed to send to channel {channel_name}")
 
-                if not accepted:
-                    self.logger.warning(f"Failed to send queued feed message to channel {channel_name}")
-                    self._record_feed_error(feed_id, 'channel', f"Failed to send to channel {channel_name}")
-                    continue
-
-                # Acceptance starts pacing even when the database write fails.
                 self._feed_last_send[feed_id] = time.time()
-                try:
-                    if self._complete_delivery(msg):
-                        self.logger.debug(f"Sent queued feed message to {channel_name}: {item_title[:50]}")
+                if accepted:
+                    self._send_failures.pop(feed_id, None)
+                    await self._finish_accepted_message(msg)
+                elif self._send_failures.get(feed_id) != failure:
+                    self._send_failures[feed_id] = failure
+                    if failure[0] == "channel":
+                        self.logger.warning(f"Failed to send queued feed message to channel {channel_name}")
                     else:
-                        # The row went away mid-send, usually because the feed was
-                        # deleted and its queue cascaded. Nothing left to mark sent.
-                        self.logger.warning(
-                            f"Feed message {msg['id']} accepted but no longer queued; "
-                            "it was not recorded as sent"
-                        )
-                except Exception as e:
-                    warning = f"Feed message {msg['id']} accepted but completion failed. Retry may duplicate it: {e}"
-                    self.logger.error(warning)
-                    self._record_feed_error(feed_id, 'other', warning)
+                        self.logger.error(f"Error sending queued feed message: {failure[1]}")
+                    await asyncio.to_thread(self._record_feed_error, feed_id, *failure)
 
         except Exception as e:
             db_path = getattr(self, 'db_path', 'unknown')
