@@ -5,14 +5,20 @@ name: Refresh vendored front-end libraries
 # them to its pull request as a second commit, so the PR diff shows the actual
 # library change.
 #
-# pull_request_target runs with a write token, so nothing from the pull
-# request's own code runs: sync.mjs comes from the base branch, the commands are
-# spelled out here rather than taken from the PR's package.json scripts, and npm
-# installs from the PR's lockfile with install scripts disabled. Packages are
-# only downloaded and copied, never executed.
+# This runs on pull_request, not pull_request_target: GitHub blocks
+# pull_request_target on public repositories by default, and the run failed to
+# start. A Dependabot-triggered pull_request run gets a read-only token unless
+# the workflow asks for more, which the permissions block below does. Only
+# Dependabot's own branches in this repository qualify (see the job's if:).
+#
+# The token can write, so nothing from the pull request's own code runs:
+# sync.mjs comes from the base branch, the commands are spelled out here rather
+# than taken from the PR's package.json scripts, and npm installs from the PR's
+# lockfile with install scripts disabled. Packages are only downloaded and
+# copied, never executed.
 
 on:
-  pull_request_target:
+  pull_request:
     types: [opened, synchronize, reopened]
     paths:
       - scripts/web-vendor/package.json
@@ -25,6 +31,7 @@ permissions:
 jobs:
   refresh:
     if: >-
+      github.actor == 'dependabot[bot]' &&
       github.event.pull_request.user.login == 'dependabot[bot]' &&
       github.event.pull_request.head.repo.full_name == github.repository
     runs-on: ubuntu-latest
