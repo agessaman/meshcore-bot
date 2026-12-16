@@ -10,7 +10,8 @@ from __future__ import annotations
 import asyncio
 import configparser
 import logging
-from unittest.mock import MagicMock
+import threading
+from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 
@@ -30,7 +31,6 @@ def _service() -> PacketCaptureService:
     svc.logger = logging.getLogger("test-packet-capture")
     svc.debug = False
     svc.mqtt_enabled = True
-    svc.mqtt_connected = False
     svc.mqtt_clients = []
     svc.should_exit = False
     return svc
@@ -39,6 +39,12 @@ def _service() -> PacketCaptureService:
 def _client_info(svc, *, connected: bool, thread_alive: bool | None, **config) -> dict:
     client = MagicMock()
     client.is_connected.return_value = connected
+
+    def start_loop():
+        client._thread = MagicMock()
+        client._thread.is_alive.return_value = True
+
+    client.loop_start.side_effect = start_loop
     if thread_alive is None:
         client._thread = None
     else:
@@ -233,6 +239,183 @@ def test_cycle_serializes_teardown_before_reconnect():
     asyncio.run(svc._cycle_mqtt_client(info, "test"))
 
     assert calls == ["disconnect", "loop_stop", "reconnect", "loop_start"]
+
+
+def _schedule_one_renewal(svc, info, monkeypatch):
+    info["config"].update(use_auth_token=True, jwt_renewal_interval=3600)
+    svc.bot = MagicMock()
+    svc.bot.meshcore.self_info = {"public_key": "abcd"}
+    svc.auth_token_method = "device"
+    svc.jwt_ttl_seconds = 86400
+    svc.private_key_hex = svc.owner_public_key = svc.owner_email = None
+    svc.global_iata = "SEA"
+    svc._wait_with_shutdown = AsyncMock(side_effect=[False, True])
+    monkeypatch.setattr(
+        "modules.service_plugins.packet_capture_service.create_auth_token_async",
+        AsyncMock(return_value="fresh"),
+    )
+
+
+def test_old_callbacks_after_jwt_cycle_cannot_change_either_broker(monkeypatch):
+    async def run():
+        svc = _service()
+        svc._get_bot_name = lambda: "test"
+        svc.mqtt_brokers = [{"host": host, "port": 1883} for host in ("a.example", "b.example")]
+        fake_mqtt = MagicMock()
+        fake_mqtt.Client.side_effect = [MagicMock(), MagicMock()]
+        monkeypatch.setattr("modules.service_plugins.packet_capture_service.mqtt", fake_mqtt)
+        monkeypatch.setattr("socket.gethostbyname", lambda host: "127.0.0.1")
+        sleep = asyncio.sleep
+        monkeypatch.setattr(asyncio, "sleep", lambda delay: sleep(0))
+        await svc.connect_mqtt_brokers()
+        first, second = svc.mqtt_clients
+        for info in svc.mqtt_clients:
+            client = info["client"]
+            client.is_connected.return_value = True
+            await asyncio.to_thread(client.on_connect, client, None, {}, 0)
+        await sleep(0)
+        assert first["connected"] and second["connected"]
+        old = first["client"]
+        stale_disconnect, stale_connect = old.on_disconnect, old.on_connect
+        _schedule_one_renewal(svc, first, monkeypatch)
+        await svc.jwt_renewal_scheduler_for_client(first)
+        old.username_pw_set.assert_called_once_with("v1_ABCD", "fresh")
+        current = first["client"]
+        await asyncio.to_thread(current.on_connect, current, None, {}, 0)
+        await asyncio.to_thread(stale_disconnect, old, None, 7)
+        await sleep(0)
+        assert first["connected"] and second["connected"] and svc.mqtt_connected
+
+        current.on_disconnect(current, None, 0)
+        stale_connect(old, None, {}, 0)
+        await sleep(0)
+        assert not first["connected"] and svc.mqtt_connected
+        second["client"].on_disconnect(second["client"], None, 0)
+        await sleep(0)
+        assert not svc.mqtt_connected
+
+    asyncio.run(run())
+
+
+def test_monitor_and_watchdog_during_jwt_teardown_share_one_cycle(monkeypatch):
+    async def run():
+        svc = _service()
+        info = _client_info(svc, connected=True, thread_alive=True)
+        _schedule_one_renewal(svc, info, monkeypatch)
+        client = info["client"]
+        loop = asyncio.get_running_loop()
+        stopped = asyncio.Event()
+        resume = threading.Event()
+
+        def stop_loop():
+            client.is_connected.return_value = False
+            client._thread = None
+            loop.call_soon_threadsafe(stopped.set)
+            assert resume.wait(5)
+
+        client.loop_stop.side_effect = stop_loop
+        start_loop = client.loop_start.side_effect
+
+        def reconnect():
+            start_loop()
+            client.is_connected.return_value = True
+
+        client.loop_start.side_effect = reconnect
+        sleep = asyncio.sleep
+        monitor_passes = 0
+
+        async def tick(delay):
+            nonlocal monitor_passes
+            if delay == 30:
+                monitor_passes += 1
+                if monitor_passes > 1:
+                    raise asyncio.CancelledError
+            await sleep(0)
+
+        monkeypatch.setattr(asyncio, "sleep", tick)
+        renewal = asyncio.create_task(svc.jwt_renewal_scheduler_for_client(info))
+        try:
+            await asyncio.wait_for(stopped.wait(), 2)
+            monitor = asyncio.create_task(svc.mqtt_reconnection_monitor())
+            check = asyncio.create_task(svc._check_mqtt_client(info, now=1000))
+            await sleep(0)
+            await sleep(0)
+        finally:
+            resume.set()
+        await asyncio.gather(renewal, monitor, check)
+        assert monitor_passes == 2
+        client.reconnect.assert_called_once()
+        assert info["connected"] and svc.mqtt_connected
+
+    asyncio.run(run())
+
+
+def test_cancellation_holds_ownership_until_executor_finishes():
+    async def run():
+        svc = _service()
+        info = _client_info(svc, connected=True, thread_alive=True)
+        loop = asyncio.get_running_loop()
+        started = asyncio.Event()
+        resume = threading.Event()
+
+        def disconnect():
+            loop.call_soon_threadsafe(started.set)
+            assert resume.wait(5)
+
+        info["client"].disconnect.side_effect = disconnect
+        cycle = asyncio.create_task(svc._cycle_mqtt_client(info, "renewal"))
+        try:
+            await asyncio.wait_for(started.wait(), 2)
+            cycle.cancel()
+            await asyncio.sleep(0)
+            assert info["cycle_lock"].locked()
+            assert not await svc._cycle_mqtt_client(info, "watchdog")
+        finally:
+            resume.set()
+        with pytest.raises(asyncio.CancelledError):
+            await cycle
+        assert not info["cycle_lock"].locked()
+        info["client"].reconnect.assert_not_called()
+
+    asyncio.run(run())
+
+
+def test_dead_thread_overrides_stale_connected_snapshot(monkeypatch):
+    svc = _service()
+    info = _client_info(svc, connected=True, thread_alive=False)
+    monkeypatch.setattr(asyncio, "sleep", AsyncMock())
+    asyncio.run(svc._check_mqtt_client(info, now=1000))
+    info["client"].reconnect.assert_called_once()
+
+
+def test_failed_cycle_releases_broker_for_retry(monkeypatch):
+    async def run():
+        svc = _service()
+        info = _client_info(svc, connected=True, thread_alive=False)
+        client = info["client"]
+        start_loop = client.loop_start.side_effect
+        client.loop_start.side_effect = RuntimeError("failed")
+        monkeypatch.setattr(asyncio, "sleep", AsyncMock())
+        assert not await svc._cycle_mqtt_client(info, "first")
+        assert not info["connected"] and not svc.mqtt_connected
+        client.loop_start.side_effect = start_loop
+        assert await svc._cycle_mqtt_client(info, "retry")
+        assert client.reconnect.call_count == 2
+        assert svc.mqtt_connected
+
+    asyncio.run(run())
+
+
+def test_aggregate_tracks_individual_watchdog_observations():
+    svc = _service()
+    first = _client_info(svc, connected=False, thread_alive=True)
+    second = _client_info(svc, connected=False, thread_alive=True)
+    for info, connected, expected in (
+        (first, True, True), (second, True, True), (first, False, True), (second, False, False)
+    ):
+        info["client"].is_connected.return_value = connected
+        asyncio.run(svc._check_mqtt_client(info, now=1000))
+        assert svc.mqtt_connected is expected
 
 
 # --- config ----------------------------------------------------------------
