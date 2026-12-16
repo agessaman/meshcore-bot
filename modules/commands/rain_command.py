@@ -10,6 +10,7 @@ import threading
 import time
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
+from enum import Enum, auto
 from typing import Any, Optional
 
 import requests
@@ -663,60 +664,61 @@ def analyze_precip_nowcast(
     return NowcastResult(state="dry_clear")
 
 
+class RainNotifyPhase(Enum):
+    """Notices consumed in this episode. An end always consumes the start."""
+
+    ARMED = auto()
+    START_CONSUMED = auto()
+    END_CONSUMED = auto()
+
+
 def decide_rain_notification(
     state: str,
     minutes: Optional[int],
     *,
     lead_minutes: int,
-    start_announced: bool,
-    end_announced: bool,
+    phase: RainNotifyPhase,
     seconds_since_last_start: Optional[float] = None,
     seconds_since_last_end: Optional[float] = None,
     renotify_minutes: int,
     announce_ending: bool = True,
-) -> tuple[Optional[str], bool, bool]:
+) -> tuple[Optional[str], RainNotifyPhase]:
     """Decide whether to push a proactive rain notice, and which kind.
 
-    A small state machine that keeps the Weather_Service from spamming a channel
-    every poll. Returns ``(kind, start_announced, end_announced)`` where ``kind``
-    is ``None``, ``"starting"`` (rain about to begin), or ``"ending"`` (rain about
-    to stop); the two booleans are the caller's updated per-episode flags.
+    Keeps the Weather_Service from spamming a channel every poll. Returns
+    ``(kind, phase)`` where ``kind`` is ``None``, ``"starting"`` (rain about to
+    begin), or ``"ending"`` (rain about to stop), and ``phase`` is the caller's
+    next per-episode phase.
 
       - ``dry_clear`` ends the episode and re-arms both notices.
-      - ``dry_incoming`` fires ``"starting"`` once when precip enters the
-        ``lead_minutes`` window.
-      - ``raining_stopping`` fires ``"ending"`` once when the clear-up enters the
-        window (unless ``announce_ending`` is False).
-      - Each notice fires at most once per episode; a ``renotify_minutes`` cooldown
-        (tracked separately per kind) absorbs forecast flapping.
+      - ``dry_incoming`` fires ``"starting"`` once from ``ARMED`` when precip
+        enters the ``lead_minutes`` window.
+      - Rain already falling consumes a missed start silently.
+      - ``raining_stopping`` fires ``"ending"`` once when the clear-up enters
+        the window (unless ``announce_ending`` is False).
+      - A ``renotify_minutes`` cooldown per kind absorbs forecast flapping. The
+        caller keeps the timestamps, so cooldowns span episodes.
     """
     if state == "dry_clear":
-        return (None, False, False)
+        return None, RainNotifyPhase.ARMED
 
-    if state == "dry_incoming":
+    if state == "dry_incoming" and phase is RainNotifyPhase.ARMED:
         if minutes is None or minutes > lead_minutes:
-            return (None, start_announced, end_announced)  # coming, but not yet within lead
-        if start_announced:
-            return (None, True, end_announced)
+            return None, phase
         if seconds_since_last_start is not None and seconds_since_last_start < renotify_minutes * 60:
-            return (None, start_announced, end_announced)  # cooldown: hold off, stay re-armed
-        return ("starting", True, end_announced)
+            return None, phase
+        return "starting", RainNotifyPhase.START_CONSUMED
 
-    # Raining now: the "starting" moment has passed (or was missed) — mark it so a
-    # late "starting" never fires.
-    if state == "raining_continuing":
-        return (None, True, end_announced)
+    if state not in ("raining_continuing", "raining_stopping") or phase is RainNotifyPhase.END_CONSUMED:
+        return None, phase
 
-    if state == "raining_stopping":
-        if not announce_ending or minutes is None or minutes > lead_minutes:
-            return (None, True, end_announced)
-        if end_announced:
-            return (None, True, True)
-        if seconds_since_last_end is not None and seconds_since_last_end < renotify_minutes * 60:
-            return (None, True, end_announced)
-        return ("ending", True, True)
-
-    return (None, start_announced, end_announced)
+    # Rain is already here, so silently consume any missed start.
+    phase = RainNotifyPhase.START_CONSUMED
+    if state == "raining_continuing" or not announce_ending or minutes is None or minutes > lead_minutes:
+        return None, phase
+    if seconds_since_last_end is not None and seconds_since_last_end < renotify_minutes * 60:
+        return None, phase
+    return "ending", RainNotifyPhase.END_CONSUMED
 
 
 class RainCommand(BaseCommand):
