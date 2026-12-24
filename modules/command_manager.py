@@ -1748,8 +1748,7 @@ class CommandManager:
         """
         # Special handling for common help requests
         if command_name.lower() in ['commands', 'list', 'all']:
-            # User is asking for a list of commands, show general help
-            return self.get_general_help(message)
+            return self.get_general_help(message, full=True)
 
         command = find_help_command(self, command_name, message)
         if command:
@@ -1774,12 +1773,13 @@ class CommandManager:
             return help_command.get_available_commands_list(message, max_length=max_length)
         return format_command_list(sorted(available_commands(self, message)), max_length)
 
-    def get_general_help(self, message: MeshMessage | None = None) -> str:
-        """Return the configured reply or a scoped list with room for the usage hint."""
+    def get_general_help(self, message: MeshMessage | None = None, *, full: bool = False) -> str:
+        """Keep channel replies compact. Only an explicit DM request can span messages."""
         if "help" in self.keywords:
             return self.keywords["help"]
         max_list = None
-        if message is not None:
+        # send_dm already splits long replies at UTF-8 boundaries.
+        if message is not None and not (full and message.is_dm):
             help_command = self.commands.get("help")
             limit = getattr(help_command, "get_max_message_length", self.get_max_message_length)
             max_list = limit(message) - len(self._HELP_PREFIX) - len(self._HELP_SUFFIX)

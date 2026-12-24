@@ -6,6 +6,10 @@ semantic versioning.
 
 ## [Unreleased]
 
+### Changed
+
+- Send `help all`, `help list` or `help commands` in a DM to get every available command, split across messages when needed. In channels these requests still return one short list. Thanks to @TheRealHaoLiu for [#442](https://github.com/agessaman/meshcore-bot/pull/442).
+
 ### Fixed
 
 - `help` and `cmd` now omit disabled commands, automatic plugins and commands unavailable in the current channel. A shortened list shows how many commands remain. If an older config still shows a fixed reply, comment out `help` and `cmd` under `[Keywords]` and reload ([#441](https://github.com/agessaman/meshcore-bot/issues/441)).

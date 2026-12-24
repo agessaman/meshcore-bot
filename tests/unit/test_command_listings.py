@@ -109,7 +109,8 @@ async def test_explicit_keyword_replies_still_override_both_lists(bot):
     bot.config["Keywords"] = {"help": '"Ask {sender}"', "cmd": '"Manual list for {sender}"'}
     manager = _load(bot, PingCommand)
     manager.send_response = AsyncMock(return_value=True)
-    assert manager.check_keywords(mock_message("help", is_dm=True)) == [("help", "Ask TestUser")]
+    for request in ("help", "help all", "help list", "help commands"):
+        assert manager.check_keywords(mock_message(request, is_dm=True)) == [("help", "Ask TestUser")]
     await manager.commands["cmd"].execute(mock_message("cmd", is_dm=True))
     assert manager.send_response.await_args.args[1] == "Manual list for TestUser"
 
