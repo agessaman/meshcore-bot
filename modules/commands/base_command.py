@@ -13,6 +13,7 @@ from contextvars import ContextVar
 from datetime import datetime
 from typing import Any, Optional
 
+from ..command_listing import is_command_available
 from ..command_prefix import (
     DECORATIVE_PREFIX_CHARS,
     find_matching_prefix,
@@ -431,16 +432,8 @@ class BaseCommand(ABC):
         return raw_value
 
     def _is_command_valid_for_channel(self, cmd_name: str, cmd_instance: Any, message: Optional[MeshMessage]) -> bool:
-        """Whether another command may be offered in ``message``'s channel (for help/cmd listings)."""
-        if message is None:
-            return True
-        if hasattr(cmd_instance, 'is_channel_allowed') and callable(cmd_instance.is_channel_allowed):
-            if not cmd_instance.is_channel_allowed(message):
-                return False
-        if hasattr(self.bot.command_manager, '_is_channel_trigger_allowed'):
-            if not self.bot.command_manager._is_channel_trigger_allowed(cmd_name, message):
-                return False
-        return True
+        """Compatibility helper for plugins using the original listing check."""
+        return is_command_available(self.bot.command_manager, cmd_name, cmd_instance, message)
 
     def get_help_text(self, message: MeshMessage | None = None) -> str:
         """Get help text for this command.
@@ -672,22 +665,20 @@ class BaseCommand(ABC):
         return message_channel_normalized in allowed_normalized
 
     def is_enabled(self) -> bool:
-        """Return whether this command is enabled per config.
+        """Read the live command switch, including the plugin's own default."""
+        if self.enabled_attr is not None:
+            return bool(getattr(self, self.enabled_attr))
 
-        Checks known enable attribute names in a stable order so feature-flag
-        attributes like ``prefix_best_enabled`` or ``geographic_guessing_enabled``
-        are not mistaken for the command master switch.
-        """
-        for attr_name in (
-            "enabled",
-            "_enabled",
-            f"{self.name}_enabled",
-            "command_enabled",
-        ):
+        # Older plugins check their own switch. Only recognize the established
+        # names so unrelated flags like prefix_best_enabled cannot hide a command.
+        for attr_name in ("enabled", "_enabled", f"{self.name}_enabled", "command_enabled"):
             value = getattr(self, attr_name, None)
             if isinstance(value, bool):
                 return value
-        return True
+        # Preserve cmd's config check for local plugins without a runtime flag.
+        return bool(self.get_config_value(
+            self._derive_config_section_name(), "enabled", fallback=True, value_type="bool"
+        ))
 
     def can_execute(self, message: MeshMessage, skip_channel_check: bool = False) -> bool:
         """Check if this command can be executed with the given message.
@@ -703,7 +694,7 @@ class BaseCommand(ABC):
             bool: True if the command can be executed, False otherwise.
         """
         # The command's own enable switch, when it names one
-        if self.enabled_attr is not None and not getattr(self, self.enabled_attr):
+        if self.enabled_attr is not None and not self.is_enabled():
             return False
 
         if not self.honors_skip_channel_check:

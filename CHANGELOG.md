@@ -8,7 +8,8 @@ semantic versioning.
 
 ### Fixed
 
-- `cmd` and `help` no longer list commands that are disabled in config.
+- `help` and `cmd` now omit disabled commands, automatic plugins and commands unavailable in the current channel. A shortened list shows how many commands remain. If an older config still shows a fixed reply, comment out `help` and `cmd` under `[Keywords]` and reload ([#441](https://github.com/agessaman/meshcore-bot/issues/441)).
+- New configs use generated command lists. The minimal example enables only its seven documented commands. `reload` and `channelpause` now honor their `enabled` settings and remain enabled by default.
 
 ## [1.3.1] - 2026-12-16
 

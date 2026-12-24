@@ -22,6 +22,8 @@ class ScheduleCommand(BaseCommand):
     """
 
     name = "schedule"
+    enabled_attr = "_enabled"
+    honors_skip_channel_check = False
     keywords = ["schedule"]
     description = "List upcoming scheduled messages and advertising interval."
     category = "admin"
@@ -49,12 +51,9 @@ class ScheduleCommand(BaseCommand):
     # BaseCommand interface
     # ------------------------------------------------------------------
 
-    def can_execute(self, message: MeshMessage, skip_channel_check: bool = False) -> bool:
-        if not self._enabled:
-            return False
-        if self._dm_only and not message.is_dm:
-            return False
-        return super().can_execute(message)
+    def is_channel_allowed(self, message: MeshMessage) -> bool:
+        """Honor the optional DM restriction for both discovery and execution."""
+        return (message.is_dm or not self._dm_only) and super().is_channel_allowed(message)
 
     def get_help_text(self, message: MeshMessage | None = None) -> str:
         return "schedule [list] — show scheduled messages and advert interval"

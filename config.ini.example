@@ -662,11 +662,10 @@ companion_min_inactive_days = 30
 test = "ack @[{sender}]{phrase_part} | {connection_info} | Received at: {timestamp}"
 ping = "Pong!"
 pong = "Ping!"
-# Override 'help' command output
-# help = "Bot Help: test (or t), ping, version, help, hello, cmd, advert, wx, aqi, sun, moon, solar, hfcond, satpass, prefix, path, sports, dice, roll, stats | More: 'help <command>'"
-
-# Override 'cmd' command output
-# cmd = "Available commands: test (or t), ping, version, help, hello, cmd, advert, wx, aqi, sun, moon, solar, hfcond, satpass, prefix, path, sports, dice, roll, stats"
+# Leave help and cmd unset to generate lists from the enabled commands.
+# Uncommenting either line replaces that list with your own fixed reply.
+# help = "Try 'help ping' for details."
+# cmd = "See https://example.com/commands"
 [Custom_Syntax]
 # Custom syntax patterns (regex) with formatted responses
 # Format: pattern = response_format
@@ -1904,6 +1903,13 @@ enabled = true
 [Channels_Command]
 enabled = true
 # channels =
+# These three commands also require an authorized admin in a DM.
+[Channelpause_Command]
+enabled = true
+[Reload_Command]
+enabled = true
+[Status_Command]
+enabled = true
 [Catfact_Command]
 enabled = true
 # channels =

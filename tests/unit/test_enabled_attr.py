@@ -49,6 +49,21 @@ def test_switch_is_read_at_call_time():
     assert cmd.can_execute(_dm()) is False
 
 
+def test_listing_uses_declared_switch_before_legacy_attribute_names():
+    class LocalCommand(_Switchable):
+        enabled_attr = "accept_requests"
+
+    cmd = LocalCommand(_bot(), enabled=True)
+    cmd.enabled = True
+    cmd.accept_requests = False
+    assert cmd.is_enabled() is False
+    assert cmd.can_execute(_dm()) is False
+    cmd.accept_requests = True
+    cmd.switchable_enabled = False
+    assert cmd.is_enabled() is True
+    assert cmd.can_execute(_dm()) is True
+
+
 def test_admin_only_requires_admin_without_acl_config():
     class _Admin(BaseCommand):
         name = "adminonly"

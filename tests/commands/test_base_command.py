@@ -181,6 +181,12 @@ class TestGetConfigValue:
         cmd = SportsCommand(command_mock_bot)
         assert cmd.is_enabled() is False
 
+    def test_is_enabled_falls_back_to_config_without_a_runtime_switch(self, command_mock_bot):
+        cmd = _TestCommand(command_mock_bot)
+        assert cmd.is_enabled() is True
+        command_mock_bot.config["Testcmd_Command"] = {"enabled": "no"}
+        assert cmd.is_enabled() is False
+
     def test_is_enabled_uses_plain_enabled_attr(self, command_mock_bot):
         """is_enabled() reads self.enabled used by hacker/announcements."""
         command_mock_bot.config.add_section("Hacker_Command")
