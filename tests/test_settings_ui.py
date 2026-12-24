@@ -244,12 +244,18 @@ class TestBuildView:
         assert len(view) > 20
 
     def test_optin_commands_show_disabled_by_default(self, view):
-        """Announcements/Greeter read enabled with fallback=False in __init__;
-        the UI must mirror that instead of showing them 'on'."""
-        for name in ("announcements", "greeter"):
+        """The Plugins page must match each command's runtime default."""
+        for name in ("announcements", "greeter", "hacker"):
             entry = self._entry(view, "command", name)
             assert entry is not None
             assert entry["enabled"] is False, f"{name} should default to disabled"
+
+    @pytest.mark.parametrize("key", ["enabled", "hacker_enabled"])
+    def test_hacker_respects_explicit_opt_in(self, key):
+        cfg = configparser.ConfigParser()
+        cfg["Hacker_Command"] = {key: "true"}
+        entry = self._entry(build_plugin_settings_view(cfg), "command", "hacker")
+        assert entry["enabled"] is True
 
     def test_regular_command_defaults_enabled(self, view):
         entry = self._entry(view, "command", "ping")

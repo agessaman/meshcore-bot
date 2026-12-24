@@ -9,6 +9,7 @@ from typing import (
     Optional,
 )
 
+from ..command_listing import available_commands, format_command_list, standalone_keywords
 from ..models import MeshMessage
 from .base_command import BaseCommand
 
@@ -76,82 +77,16 @@ class CmdCommand(BaseCommand):
             'prefix', 'path', 'sports', 'dice', 'roll', 'stats'
         ]
 
-        # Get all command names (only those available in this context)
-        all_commands = []
+        manager = self.bot.command_manager
+        names = set(available_commands(manager, message))
+        names.update(standalone_keywords(manager, message))
 
-        # Include plugin commands that are valid for this channel
-        for cmd_name, cmd_instance in self.bot.command_manager.commands.items():
-            # Skip system commands without keywords (like greeter)
-            if hasattr(cmd_instance, 'keywords') and cmd_instance.keywords:
-                section_name = cmd_instance._derive_config_section_name()
-                if not cmd_instance.get_config_value(section_name, 'enabled', fallback=True, value_type='bool'):
-                    continue
-                if not self._is_command_valid_for_channel(cmd_name, cmd_instance, message):
-                    continue
-                all_commands.append(cmd_name)
-
-        # Include config keywords that aren't handled by plugins (and are allowed in channel)
-        for keyword in self.bot.command_manager.keywords:
-            # Check if this keyword is already handled by a plugin
-            is_plugin_keyword = any(
-                keyword.lower() in [k.lower() for k in cmd.keywords]
-                for cmd in self.bot.command_manager.commands.values()
-            )
-            if not is_plugin_keyword:
-                if message is not None and hasattr(self.bot.command_manager, '_is_channel_trigger_allowed'):
-                    if not self.bot.command_manager._is_channel_trigger_allowed(keyword, message):
-                        continue
-                all_commands.append(keyword)
-
-        # Remove duplicates and sort
-        all_commands = sorted(set(all_commands))
-
-        # Prioritize: put priority commands first, then others
-        prioritized = []
-        remaining = []
-
-        for cmd in all_commands:
-            if cmd in priority_commands:
-                prioritized.append(cmd)
-            else:
-                remaining.append(cmd)
-
-        # Sort priority commands by their order in priority_commands list
-        prioritized = sorted(prioritized, key=lambda x: priority_commands.index(x) if x in priority_commands else 999)
-
-        # Combine: priority first, then others
-        command_names = prioritized + sorted(remaining)
-
-        # Build the list, respecting max_length if provided
+        ordered = [name for name in priority_commands if name in names]
+        ordered.extend(sorted(names.difference(priority_commands)))
         if max_length is None:
-            return ', '.join(command_names)
-
-        # Build list within length limit
-        result: list[str] = []
+            return format_command_list(ordered)
         prefix = "Available commands: "
-        current_length = len(prefix)
-
-        for cmd in command_names:
-            # Calculate length if we add this command: ", cmd" or "cmd" (first one)
-            test_length = current_length + len(', ') + len(cmd) if result else current_length + len(cmd)
-
-            if test_length <= max_length:
-                if result:
-                    result.append(cmd)
-                    current_length += len(', ') + len(cmd)
-                else:
-                    result.append(cmd)
-                    current_length += len(cmd)
-            else:
-                # Can't fit this command, add count of remaining
-                remaining_count = len(command_names) - len(result)
-                if remaining_count > 0:
-                    suffix = f" ({remaining_count} more)"
-                    if current_length + len(suffix) <= max_length:
-                        result.append(suffix)
-                break
-
-        return prefix + ', '.join(result)
+        return prefix + format_command_list(ordered, max_length - len(prefix))
 
     async def execute(self, message: MeshMessage) -> bool:
         """Execute the cmd command.

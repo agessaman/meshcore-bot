@@ -20,6 +20,13 @@ from typing import Any
 
 from meshcore import EventType
 
+from .command_listing import (
+    available_commands,
+    find_help_command,
+    format_command_list,
+    format_help_reply,
+    standalone_keywords,
+)
 from .command_prefix import (
     load_command_prefix_settings,
     parse_command_prefixes,
@@ -937,20 +944,10 @@ class CommandManager:
                         if not self._is_channel_trigger_allowed('help', message):
                             break
 
-                    # Channel check passed, process help request
-                    if content_lower.startswith(help_keyword + ' '):
-                        command_name = content_lower[len(help_keyword):].strip()  # Remove help keyword prefix
-                        help_text = self.get_help_for_command(command_name, message)
-                        # Format the help response with message data (same as other keywords)
-                        help_text = self.format_keyword_response(help_text, message)
-                        matches.append(('help', help_text))
-                        return matches
-                    elif content_lower == help_keyword:
-                        help_text = self.get_general_help(message)
-                        # Format the help response with message data (same as other keywords)
-                        help_text = self.format_keyword_response(help_text, message)
-                        matches.append(('help', help_text))
-                        return matches
+                    command_name = content_lower[len(help_keyword):].strip()
+                    if command_name:
+                        return [('help', self.get_help_for_command(command_name, message))]
+                    return [('help', self.get_general_help(message))]
 
         # Check all loaded plugins for matches
         for command_name, command in self.commands.items():
@@ -988,24 +985,7 @@ class CommandManager:
                     matches.append((command_name, None))
 
         # Check remaining keywords that don't have plugins
-        for keyword, response_format in self.keywords.items():
-            # Skip if we already have a plugin handling this keyword
-            if any(keyword.lower() in [k.lower() for k in cmd.keywords] for cmd in self.commands.values()):
-                continue
-
-            # Check channel restrictions for plain keywords (same as commands)
-            # DMs are allowed if respond_to_dms is enabled
-            if message.is_dm:
-                if not self.bot.config.getboolean('Channels', 'respond_to_dms', fallback=True):
-                    continue  # DMs disabled, skip this keyword
-            else:
-                # For channel messages, check if channel is in monitor_channels
-                if message.channel not in self.monitor_channels:
-                    continue  # Channel not monitored, skip this keyword
-                # When channel_keywords is set, only allow listed triggers in channel
-                if not self._is_channel_trigger_allowed(keyword, message):
-                    continue
-
+        for keyword, response_format in standalone_keywords(self, message).items():
             keyword_lower = keyword.lower()
 
             # Check for exact match first
@@ -1752,28 +1732,6 @@ class CommandManager:
                 return ChannelSendOutcome(i, len(chunks))
         return ChannelSendOutcome(len(chunks), len(chunks))
 
-    def _find_help_command(self, lookup_name: str) -> Any | None:
-        """Resolve an exact command name or alias."""
-        normalized_name = lookup_name.lower()
-        command = self.commands.get(normalized_name) or self.commands.get(lookup_name)
-        if command:
-            return command
-
-        if hasattr(self, 'plugin_loader') and hasattr(self.plugin_loader, 'keyword_mappings'):
-            mapped_name = self.plugin_loader.keyword_mappings.get(normalized_name)
-            if mapped_name:
-                command = self.commands.get(mapped_name)
-                if command:
-                    return command
-
-        for cmd_instance in self.commands.values():
-            if (
-                hasattr(cmd_instance, 'keywords')
-                and normalized_name in [keyword.lower() for keyword in cmd_instance.keywords]
-            ):
-                return cmd_instance
-        return None
-
     def get_help_for_command(self, command_name: str, message: MeshMessage | None = None) -> str:
         """Get help text for a specific command (LoRa-friendly compact format).
 
@@ -1786,87 +1744,57 @@ class CommandManager:
         """
         # Special handling for common help requests
         if command_name.lower() in ['commands', 'list', 'all']:
-            # User is asking for a list of commands, show general help
-            return self.get_general_help(message)
+            return self.get_general_help(message, full=True)
 
-        requested_name = command_name.strip()
-        command = self._find_help_command(requested_name)
-        if not command and requested_name:
-            command = self._find_help_command(requested_name.split(maxsplit=1)[0])
+        command = find_help_command(self, command_name, message)
         if command:
             help_text = help_text_for(command, message)
+            # Expand plugin templates before inserting the user's request. A
+            # literal name such as "{sender}" is never a keyword template.
+            if message is not None and "{" in help_text:
+                help_text = self.format_keyword_response(help_text, message)
             if hasattr(self.bot, 'translator'):
                 return self.bot.translator.translate('commands.help.specific', command=command_name, help_text=help_text)
             return f"Help {command_name}: {help_text}"
 
-        # If still not found, return unknown command message with helpful suggestion
-        # Use the help command's method to get popular commands (only primary names, no aliases)
-        available_str = ""
-        if 'help' in self.commands:
-            help_command = self.commands['help']
-            if hasattr(help_command, 'get_available_commands_list'):
-                available_str = help_command.get_available_commands_list(message)
+        def unknown(names: str) -> str:
+            if hasattr(self.bot, 'translator'):
+                return self.bot.translator.translate('commands.help.unknown', command=command_name, available=names)
+            return f"Unknown: {command_name}. Available: {names}. Try 'help' for command list."
 
-        # Fallback if help command doesn't have the method
-        if not available_str:
-            # Only show primary command names, not keywords
-            primary_names = sorted([
-                cmd.name if hasattr(cmd, 'name') else name
-                for name, cmd in self.commands.items()
-            ])
-            available_str = ', '.join(primary_names)
-
-        if hasattr(self.bot, 'translator'):
-            return self.bot.translator.translate('commands.help.unknown', command=command_name, available=available_str)
-        return f"Unknown: {command_name}. Available: {available_str}. Try 'help' for command list."
+        return format_help_reply(
+            unknown,
+            lambda budget: self._help_command_list(message, budget),
+            self.get_max_message_length(message) if message is not None else None,
+        )
 
     # Prefix and suffix for general help (reserve space so suffix is never cut off)
     _HELP_PREFIX = "Bot Help: "
     _HELP_SUFFIX = " | More: 'help <command>'"
 
-    def get_general_help(self, message: MeshMessage | None = None) -> str:
-        """Get general help text from config (LoRa-friendly compact format).
+    def _help_command_list(self, message: MeshMessage | None, max_length: int | None = None) -> str:
+        """Use the same visibility rules for suggestions and the no-plugin fallback."""
+        help_command = self.commands.get("help")
+        if help_command and hasattr(help_command, "get_available_commands_list"):
+            return help_command.get_available_commands_list(message, max_length=max_length)
+        return format_command_list(sorted(available_commands(self, message)), max_length)
 
-        When message is provided, only lists commands valid for the message's channel.
-        Reserves space for the suffix so the message always ends with | More: 'help <command>'.
-        """
-        # Prefer keywords config if user has customized help
-        if 'help' in self.keywords:
-            return self.keywords['help']
-        # Fallback: build compact list from available commands (filtered by channel)
-        if 'help' in self.commands:
-            help_command = self.commands['help']
-            if hasattr(help_command, 'get_available_commands_list'):
-                max_list = None
-                if message and hasattr(help_command, 'get_max_message_length'):
-                    max_total = help_command.get_max_message_length(message)
-                    max_list = max_total - len(self._HELP_PREFIX) - len(self._HELP_SUFFIX)
-                available_str = help_command.get_available_commands_list(message, max_length=max_list)
-                return f"{self._HELP_PREFIX}{available_str}{self._HELP_SUFFIX}"
-        # Last resort: simple list of command names (filtered by channel when message provided)
-        help_cmd = self.commands.get('help')
-        if help_cmd and hasattr(help_cmd, '_is_command_valid_for_channel') and message:
-            primary_names = sorted([
-                cmd.name if hasattr(cmd, 'name') else name
-                for name, cmd in self.commands.items()
-                if help_cmd._is_command_valid_for_channel(name, cmd, message)
-            ])
-        else:
-            primary_names = sorted([
-                cmd.name if hasattr(cmd, 'name') else name
-                for name, cmd in self.commands.items()
-            ])
-        # Truncate list to reserve space for suffix when message (and thus max length) is known
-        if message and help_cmd and hasattr(help_cmd, 'get_max_message_length'):
-            max_total = help_cmd.get_max_message_length(message)
-            max_list = max_total - len(self._HELP_PREFIX) - len(self._HELP_SUFFIX)
-            if hasattr(help_cmd, '_format_commands_list_to_length'):
-                list_str = help_cmd._format_commands_list_to_length(primary_names, max_list)
-            else:
-                list_str = ', '.join(primary_names)
-        else:
-            list_str = ', '.join(primary_names)
-        return f"{self._HELP_PREFIX}{list_str}{self._HELP_SUFFIX}"
+    def get_general_help(self, message: MeshMessage | None = None, *, full: bool = False) -> str:
+        """Keep channel replies compact. Only an explicit DM request can span messages."""
+        if "help" in self.keywords:
+            template = self.keywords["help"]
+            return self.format_keyword_response(template, message) if message is not None else template
+        max_bytes = None
+        # send_dm already splits long replies at UTF-8 boundaries.
+        if message is not None and not (full and message.is_dm):
+            help_command = self.commands.get("help")
+            limit = getattr(help_command, "get_max_message_length", self.get_max_message_length)
+            max_bytes = limit(message)
+        return format_help_reply(
+            lambda names: f"{self._HELP_PREFIX}{names}{self._HELP_SUFFIX}",
+            lambda budget: self._help_command_list(message, budget),
+            max_bytes,
+        )
 
     async def send_response(
         self,
@@ -2529,6 +2457,7 @@ class CommandManager:
 
     def get_available_commands_list(self) -> str:
         """Get a formatted list of available commands"""
+        commands = available_commands(self)
         commands_list = ""
 
         # Group commands by category
@@ -2541,14 +2470,14 @@ class CommandManager:
 
         commands_list += "**Basic Commands:**\n"
         for cmd in basic_commands:
-            if cmd in self.commands:
-                help_text = self.commands[cmd].get_help_text()
+            if cmd in commands:
+                help_text = commands[cmd].get_help_text()
                 commands_list += f"• `{cmd}` - {help_text}\n"
 
         commands_list += "\n**Custom Syntax:**\n"
         for cmd in custom_syntax:
-            if cmd in self.commands:
-                help_text = self.commands[cmd].get_help_text()
+            if cmd in commands:
+                help_text = commands[cmd].get_help_text()
                 # Add user-friendly aliases
                 if cmd == 't_phrase':
                     commands_list += f"• `t phrase` - {help_text}\n"
@@ -2557,26 +2486,26 @@ class CommandManager:
 
         commands_list += "\n**Special Commands:**\n"
         for cmd in special_commands:
-            if cmd in self.commands:
-                help_text = self.commands[cmd].get_help_text()
+            if cmd in commands:
+                help_text = commands[cmd].get_help_text()
                 commands_list += f"• `{cmd}` - {help_text}\n"
 
         commands_list += "\n**Weather Commands:**\n"
         for cmd in weather_commands:
-            if cmd in self.commands:
-                help_text = self.commands[cmd].get_help_text()
+            if cmd in commands:
+                help_text = commands[cmd].get_help_text()
                 commands_list += f"• `{cmd}` - {help_text}\n"
 
         commands_list += "\n**Solar Commands:**\n"
         for cmd in solar_commands:
-            if cmd in self.commands:
-                help_text = self.commands[cmd].get_help_text()
+            if cmd in commands:
+                help_text = commands[cmd].get_help_text()
                 commands_list += f"• `{cmd}` - {help_text}\n"
 
         commands_list += "\n**Sports Commands:**\n"
         for cmd in sports_commands:
-            if cmd in self.commands:
-                help_text = self.commands[cmd].get_help_text()
+            if cmd in commands:
+                help_text = commands[cmd].get_help_text()
                 commands_list += f"• `{cmd}` - {help_text}\n"
 
         return commands_list
