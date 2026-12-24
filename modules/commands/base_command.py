@@ -430,6 +430,21 @@ class BaseCommand(ABC):
             return [item.strip() for item in raw_value.split(',') if item.strip()]
         return raw_value
 
+    def _is_command_listed(self, cmd_name: str, cmd_instance: Any, message: Optional[MeshMessage]) -> bool:
+        """Whether another command belongs in a help/cmd listing: invocable, enabled, allowed in this channel."""
+        # Commands without keywords (e.g. greeter) run on their own; nobody can send them.
+        if not getattr(cmd_instance, 'keywords', None):
+            return False
+        # Opt-in commands (settings_enabled_default = False) are off when the key is absent.
+        if not cmd_instance.get_config_value(
+            cmd_instance._derive_config_section_name(),
+            'enabled',
+            fallback=getattr(cmd_instance, 'settings_enabled_default', True),
+            value_type='bool',
+        ):
+            return False
+        return self._is_command_valid_for_channel(cmd_name, cmd_instance, message)
+
     def _is_command_valid_for_channel(self, cmd_name: str, cmd_instance: Any, message: Optional[MeshMessage]) -> bool:
         """Whether another command may be offered in ``message``'s channel (for help/cmd listings)."""
         if message is None:

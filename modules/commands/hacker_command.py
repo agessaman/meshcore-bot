@@ -413,6 +413,10 @@ class HackerCommand(BaseCommand):
     description = "Simulates hacking a supervillain's mainframe with hilarious error messages"
     category = "fun"
 
+    # Opt-in command: __init__ reads 'enabled' with fallback=False, so the
+    # settings UI must also show "off" when the key is absent.
+    settings_enabled_default = False
+
     # Documentation
     short_description = "Try Linux commands and get supervillain mainframe errors"
     usage = "<linux_command>"

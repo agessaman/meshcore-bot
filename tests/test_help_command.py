@@ -7,7 +7,10 @@ from unittest.mock import MagicMock, Mock
 
 import pytest
 
+from modules.commands.hacker_command import HackerCommand
 from modules.commands.help_command import HelpCommand
+from modules.commands.ping_command import PingCommand
+from modules.commands.sports_command import SportsCommand
 from tests.conftest import mock_message
 
 # ---------------------------------------------------------------------------
@@ -641,6 +644,35 @@ class TestGetAvailableCommandsList:
         # The used command appears first, but the unused one must also be listed.
         assert "ping" in result
         assert "version" in result
+
+    @pytest.mark.parametrize("db_fails", [False, True])
+    def test_disabled_and_keywordless_commands_are_not_listed(self, db_fails):
+        """#441: help must list only what the config enables, with or without usage stats."""
+        bot = _make_bot()
+        bot.config.read_dict({"Sports_Command": {"enabled": "false"}, "Greeter_Command": {"enabled": "true"}})
+        if db_fails:
+            bot.db_manager.connection = Mock(side_effect=Exception("DB down"))
+        bot.command_manager.plugin_loader.keyword_mappings = {}
+        greeter = Mock(spec=["name", "keywords"])
+        greeter.name, greeter.keywords = "greeter", []
+        bot.command_manager.commands = {
+            "ping": PingCommand(bot),
+            "sports": SportsCommand(bot),
+            "greeter": greeter,
+        }
+
+        assert HelpCommand(bot).get_available_commands_list() == "ping"
+
+    def test_opt_in_command_is_listed_only_when_enabled(self):
+        """hacker is off unless configured, so a missing section must not list it."""
+        bot = _make_bot()
+        bot.command_manager.plugin_loader.keyword_mappings = {}
+        bot.command_manager.commands = {"hacker": HackerCommand(bot)}
+        cmd = HelpCommand(bot)
+
+        assert cmd.get_available_commands_list() == ""
+        bot.config.read_dict({"Hacker_Command": {"enabled": "true"}})
+        assert cmd.get_available_commands_list() == "hacker"
 
     def test_db_exception_falls_back_gracefully(self):
         """If DB raises, falls back to sorted command names."""

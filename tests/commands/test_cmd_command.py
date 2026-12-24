@@ -4,6 +4,7 @@ import pytest
 
 from modules.commands.alert_command import AlertCommand
 from modules.commands.cmd_command import CmdCommand
+from modules.commands.hacker_command import HackerCommand
 from modules.commands.ping_command import PingCommand
 from modules.commands.sports_command import SportsCommand
 from modules.commands.trace_command import TraceCommand
@@ -111,6 +112,16 @@ class TestCmdCommand:
         assert result is True
         assert 'ping' in call_args[0][1]
         assert 'sports' in call_args[0][1]
+
+    def test_opt_in_command_without_config_section_is_not_listed(self, command_mock_bot):
+        """hacker defaults to off, so a missing section must not list it."""
+        command_mock_bot.command_manager.keywords = {}
+        command_mock_bot.command_manager.commands = {
+            'ping': PingCommand(command_mock_bot),
+            'hacker': HackerCommand(command_mock_bot),
+        }
+
+        assert CmdCommand(command_mock_bot)._get_commands_list() == "ping"
 
     @pytest.mark.asyncio
     async def test_execute_returns_command_list(self, command_mock_bot):

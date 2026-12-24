@@ -152,10 +152,11 @@ class HelpCommand(BaseCommand):
         """Get a list of most popular commands in descending order.
 
         Queries usage statistics to order commands by popularity. Ensures each
-        command is listed only once using its primary name. When message is
-        provided, only returns commands valid for the message's channel (respects
-        per-command channel overrides and channel_keywords). When max_length is
-        set, truncates the list so the result fits (appends " (N more)" when needed).
+        command is listed only once using its primary name. Disabled commands
+        are left out. When message is provided, only returns commands valid for
+        the message's channel (respects per-command channel overrides and
+        channel_keywords). When max_length is set, truncates the list so the
+        result fits (appends " (N more)" when needed).
 
         Args:
             message: Optional message for context filtering. When provided, only
@@ -172,10 +173,10 @@ class HelpCommand(BaseCommand):
             keyword_mappings = plugin_loader.keyword_mappings.copy() if hasattr(plugin_loader, 'keyword_mappings') else {}
 
             # Build a set of all primary command names and ensure they map to themselves
-            # Filter by channel when message is provided
+            # Leave out disabled commands, and filter by channel when message is provided
             primary_names = set()
             for cmd_name, cmd_instance in self.bot.command_manager.commands.items():
-                if not self._is_command_valid_for_channel(cmd_name, cmd_instance, message):
+                if not self._is_command_listed(cmd_name, cmd_instance, message):
                     continue
                 primary_name = cmd_instance.name if hasattr(cmd_instance, 'name') else cmd_name
                 primary_names.add(primary_name)
@@ -232,10 +233,8 @@ class HelpCommand(BaseCommand):
                                 command_counts[primary_name] += count
             except Exception as e:
                 self.logger.debug(f"Error querying command stats: {e}")
-                # If stats table doesn't exist or query fails, fall back to all commands
-                for cmd_name in self.bot.command_manager.commands:
-                    primary_name = self.bot.command_manager.commands[cmd_name].name if hasattr(self.bot.command_manager.commands[cmd_name], 'name') else cmd_name
-                    command_counts[primary_name] = 0
+                # No usage stats: every listed command gets count 0 below
+                command_counts.clear()
 
             # Ensure every channel-valid command appears even if it has no usage stats
             # yet. Without this, a populated command_stats table would make the list show
@@ -255,11 +254,11 @@ class HelpCommand(BaseCommand):
                 # Extract just the command names (only primary names, no aliases)
                 command_names = [name for name, _ in sorted_commands]
             else:
-                # Fallback: use all primary command names (filtered by channel)
+                # Fallback: use all listed primary command names
                 command_names = sorted([
                     cmd.name if hasattr(cmd, 'name') else name
                     for name, cmd in self.bot.command_manager.commands.items()
-                    if self._is_command_valid_for_channel(name, cmd, message)
+                    if self._is_command_listed(name, cmd, message)
                 ])
 
             # Apply max_length truncation when reserved for suffix (e.g. " | More: 'help <command>'")
@@ -267,11 +266,11 @@ class HelpCommand(BaseCommand):
 
         except Exception as e:
             self.logger.error(f"Error getting available commands list: {e}")
-            # Fallback to simple list of all command names (filtered by channel)
+            # Fallback to simple list of all listed command names
             command_names = sorted([
                 cmd.name if hasattr(cmd, 'name') else name
                 for name, cmd in self.bot.command_manager.commands.items()
-                if self._is_command_valid_for_channel(name, cmd, message)
+                if self._is_command_listed(name, cmd, message)
             ])
             return self._format_commands_list_to_length(command_names, max_length)
 

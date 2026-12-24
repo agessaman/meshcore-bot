@@ -6,6 +6,10 @@ semantic versioning.
 
 ## [Unreleased]
 
+### Fixed
+
+- `help` no longer lists commands that are disabled in config, or commands nobody can send such as `greeter` ([#441](https://github.com/agessaman/meshcore-bot/issues/441)). `help` and `cmd` now share one check, which also treats the opt-in commands (`announcements`, `hacker`) as off when their section is missing, as the commands themselves do. The Plugins page shows `hacker` as off in that case too.
+
 ## [1.3.1] - 2026-12-16
 
 ### Added
