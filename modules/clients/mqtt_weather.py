@@ -17,8 +17,12 @@ from dataclasses import dataclass
 from typing import Any
 
 from ..security_utils import sanitize_input
+from ..utils import config_value
 
 MQTT_WEATHER_PREFIX = "custom.mqtt_weather."
+
+# json_template when [MqttWeather] doesn't set one.
+DEFAULT_JSON_TEMPLATE = "{time} | {temperature_f}°F ({temperature_c}°C) | RH {humidity}%"
 
 # Placeholders allowed in json_template (str.format_map); keys match typical station JSON fields.
 JSON_TEMPLATE_PLACEHOLDERS = frozenset(
@@ -99,19 +103,22 @@ def get_mqtt_weather_topic(config: ConfigParser, location: str | None) -> str | 
         location = location.strip()
         location_lower = location.lower()
         prefix = MQTT_WEATHER_PREFIX
-        for key, value in config.items(section):
-            if not key.startswith(prefix):
+        # Names only: reading every value would interpolate the whole section,
+        # and a literal '%' in any of them would raise here.
+        for name in config.options(section):
+            if not name.startswith(prefix):
                 continue
-            key_location = key[len(prefix) :].strip()
-            if key_location.lower() == location_lower:
-                topic = (value or "").strip()
-                if topic and validate_mqtt_weather_topic(topic):
-                    return topic
+            key_location = name[len(prefix) :].strip()
+            if key_location.lower() != location_lower:
+                continue
+            topic = (config_value(config, section, name) or "").strip()
+            if topic and validate_mqtt_weather_topic(topic):
+                return topic
         return None
 
     default_key = f"{MQTT_WEATHER_PREFIX}default"
     if config.has_option(section, default_key):
-        topic = config.get(section, default_key, fallback="").strip()
+        topic = config_value(config, section, default_key).strip()
         if topic and validate_mqtt_weather_topic(topic):
             return topic
     return None
@@ -125,10 +132,10 @@ def iter_mqtt_weather_topics(config: ConfigParser) -> list[str]:
     seen: set[str] = set()
     out: list[str] = []
     prefix = MQTT_WEATHER_PREFIX
-    for key, value in config.items(section):
-        if not key.startswith(prefix):
+    for name in config.options(section):
+        if not name.startswith(prefix):
             continue
-        topic = (value or "").strip()
+        topic = (config_value(config, section, name) or "").strip()
         if not topic or not validate_mqtt_weather_topic(topic):
             continue
         if topic not in seen:
@@ -159,9 +166,7 @@ def load_mqtt_weather_format_config(config: ConfigParser) -> MqttWeatherFormatCo
     if mode not in ("passthrough", "json_template"):
         mode = "passthrough"
 
-    default_template = (
-        "{time} | {temperature_f}°F ({temperature_c}°C) | RH {humidity}%"
-    )
+    default_template = DEFAULT_JSON_TEMPLATE
     template = default_template
     dev_key = ""
     dev_val = ""
@@ -367,7 +372,10 @@ def format_mqtt_weather_payload(
 
     temp_c: float | None = None
     if temp_f is not None:
-        temp_c = (temp_f - 32.0) * 5.0 / 9.0
+        # Rounded to one decimal (the usual precision of the °F reading) so the bare
+        # {temperature_c} placeholder renders e.g. 16.3 rather than 16.27777777777778.
+        # Adding 0.0 turns -0.0 (31.95°F) into 0.0 so it doesn't print as "-0.0".
+        temp_c = round((temp_f - 32.0) * 5.0 / 9.0, 1) + 0.0
 
     uptime_i = _coerce_nonnegative_int(data.get("uptime_s"))
 

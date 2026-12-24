@@ -12,6 +12,7 @@ import logging
 import os
 import time
 from datetime import datetime, timezone
+from enum import Enum, auto
 from typing import Any, Optional
 
 # Import meshcore
@@ -76,8 +77,21 @@ NEIGHBORS_ATTEMPT_STATE_KEY = "packet_capture.last_neighbors_attempt"
 # instead, which is longer.
 NEIGHBORS_RETRY_BACKOFF_SECONDS = 300.0
 
+# waev.app rejects a JWT whose exp is more than an hour past its iat, so the
+# project-wide 24-hour default cannot authenticate there (#248). These are the
+# values its brokers accept, applied only when nothing else was configured;
+# renewal is set just under the TTL so a token is replaced before it expires.
+WAEV_JWT_TTL_SECONDS = 3600
+WAEV_JWT_RENEWAL_INTERVAL = 3500
+
 # Sentinel meaning "no IATA configured" (documented as invalid in config.ini.example).
 DEFAULT_IATA = "XYZ"
+
+
+def _is_waev_host(host: str) -> bool:
+    """Whether ``host`` is a waev.app broker (the apex or any subdomain)."""
+    normalized = (host or "").strip().lower().rstrip(".")
+    return normalized == "waev.app" or normalized.endswith(".waev.app")
 
 
 def _decode_key_str(key_str: str) -> Optional[bytes]:
@@ -153,6 +167,13 @@ class _RotatingPacketLog:
             self._handler.close()
         elif self._fh is not None:
             self._fh.close()
+
+
+class _MqttPhase(Enum):
+    CONNECTING = auto()
+    ONLINE = auto()
+    DISCONNECTED = auto()
+    CYCLING = auto()
 
 
 class PacketCaptureService(BaseServicePlugin):
@@ -247,6 +268,28 @@ class PacketCaptureService(BaseServicePlugin):
         {"key": "neighbors_self_scopes", "label": "Own scopes override", "type": "str",
          "group": "Neighbors", "default": "", "width": "lg",
          "help": "Override for this node's own \"self.scopes\" value. Empty asks the device."},
+        {"key": "observer_name", "label": "Observer name", "type": "str", "default": "",
+         "help": "Name published for this observer. Blank = the radio's name."},
+        {"key": "decode_payloads", "label": "Decode payloads", "type": "bool", "default": False,
+         "help": "Decode text and structured payloads into a nested 'decoded' object."},
+        {"key": "include_decoded", "label": "Publish decoded (all brokers)", "type": "bool", "default": False,
+         "help": "Default for each broker's include_decoded toggle."},
+        {"key": "decode_include_public", "label": "Decode Public channel", "type": "bool", "default": True,
+         "help": "Include the Public channel key when decoding."},
+        {"key": "decode_hashtag_channels", "label": "Decode hashtag channels", "type": "list", "default": "",
+         "help": "Hashtag channel names to decode (keys are derived from the names)."},
+        {"key": "decode_channel_keys", "label": "Decode channel keys", "type": "password", "default": "",
+         "help": "Custom channels as name=key pairs, comma-separated (key: 32-char hex or base64)."},
+        {"key": "log_rotation", "label": "Log rotation", "type": "enum",
+         "options": [{"value": "off", "label": "Off (default)"}, {"value": "size", "label": "By size"},
+                     {"value": "time", "label": "By time"}],
+         "default": "off", "help": "How the packet log file is rotated."},
+        {"key": "log_max_bytes", "label": "Log max size", "type": "str", "default": "0",
+         "help": "Size rotation threshold, e.g. 10MB."},
+        {"key": "log_rotation_when", "label": "Rotate when", "type": "str", "default": "midnight",
+         "help": "Time rotation interval (midnight, h, d, w0-w6)."},
+        {"key": "log_backup_count", "label": "Log backups", "type": "int", "min": 0, "default": 5,
+         "help": "Rotated log files to keep."},
     ]
 
     # Repeating structured blocks (see modules/settings_schema.py). Each MQTT
@@ -271,10 +314,26 @@ class PacketCaptureService(BaseServicePlugin):
                 {"key": "tls_insecure", "label": "Skip TLS verification", "type": "bool", "default": False,
                  "help": "INSECURE — accept any broker certificate. Only for self-signed brokers on a "
                          "trusted network; leave off so certificate and hostname are verified."},
+                {"key": "username", "label": "Username", "type": "str", "default": "",
+                 "help": "Broker username, when not using a JWT."},
+                {"key": "password", "label": "Password", "type": "password", "default": "",
+                 "help": "Broker password, when not using a JWT."},
                 {"key": "use_auth_token", "label": "Use JWT auth token", "type": "bool", "default": False,
                  "help": "Authenticate with a signed JWT instead of username/password."},
                 {"key": "token_audience", "label": "Token audience", "type": "str", "default": "",
                  "help": "JWT audience claim (when using auth token)."},
+                {"key": "jwt_reconnect_on_renew", "label": "Reconnect on token renewal",
+                 "type": "bool", "default": True,
+                 "help": "Reconnect right after renewing the token, so the fresh one is in "
+                         "force. Brokers that enforce the JWT's expiry drop the session "
+                         "otherwise. Turn off only if your broker ignores expiry."},
+                {"key": "jwt_renewal_interval", "label": "JWT renewal interval", "type": "int", "min": 0,
+                 "default": "", "unit": "s",
+                 "help": "Blank = the service-wide JWT renewal interval."},
+                {"key": "jwt_ttl_seconds", "label": "JWT TTL", "type": "int", "min": 1, "default": "", "unit": "s",
+                 "help": "Blank = the service-wide JWT TTL."},
+                {"key": "topic_prefix", "label": "Topic prefix", "type": "str", "default": "",
+                 "help": "Base for the status/packets topics when those aren't set."},
                 {"key": "topic_status", "label": "Status topic", "type": "str", "default": ""},
                 {"key": "topic_packets", "label": "Packets topic", "type": "str", "default": ""},
                 {"key": "neighbors", "label": "Publish neighbours", "type": "bool", "default": True,
@@ -286,9 +345,20 @@ class PacketCaptureService(BaseServicePlugin):
                          "'neighbors', else <topic prefix>/neighbors."},
                 {"key": "websocket_path", "label": "WebSocket path", "type": "str", "default": "/mqtt",
                  "help": "Path when transport is websockets."},
-                {"key": "client_id", "label": "Client ID", "type": "str", "default": ""},
+                {"key": "client_id", "label": "Client ID", "type": "str", "default": "",
+                 "help": "Leave empty to generate one per broker. Set explicitly only if the "
+                         "broker requires a fixed ID; two brokers must never share one."},
+                {"key": "keepalive", "label": "Keepalive", "type": "int", "min": 5, "max": 3600,
+                 "default": 60,
+                 "help": "Seconds between PINGREQs. Lower it (30) for websockets through a proxy "
+                         "that drops idle connections."},
                 {"key": "upload_packet_types", "label": "Upload packet types", "type": "str", "default": "",
                  "help": "Comma-separated type numbers (e.g. 2,4). Empty = upload all."},
+                {"key": "include_decoded", "label": "Publish decoded", "type": "enum",
+                 "options": [{"value": "", "label": "Same as all brokers"},
+                             {"value": "true", "label": "On"}, {"value": "false", "label": "Off"}],
+                 "default": "",
+                 "help": "Publish the decoded object to this broker. Needs Decode payloads on."},
             ],
         }
     ]
@@ -369,7 +439,6 @@ class PacketCaptureService(BaseServicePlugin):
 
         # MQTT
         self.mqtt_clients: list[dict[str, Any]] = []
-        self.mqtt_connected = False
 
         # Stats/status publishing
         self.stats_status_enabled = self.get_config_bool("stats_in_status_enabled", True)
@@ -678,6 +747,8 @@ class PacketCaptureService(BaseServicePlugin):
 
         global_jwt_renewal = config.getint("PacketCapture", "jwt_renewal_interval", fallback=43200)
         global_jwt_ttl = config.getint("PacketCapture", "jwt_ttl_seconds", fallback=86400)
+        global_renewal_set = config.has_option("PacketCapture", "jwt_renewal_interval")
+        global_ttl_set = config.has_option("PacketCapture", "jwt_ttl_seconds")
 
         # Parse multiple brokers (mqtt1_*, mqtt2_*, etc.)
         broker_num = 1
@@ -701,21 +772,42 @@ class PacketCaptureService(BaseServicePlugin):
                 if not upload_packet_types:
                     upload_packet_types = None
 
+            host = config.get("PacketCapture", server_key, fallback="localhost")
+            # waev.app refuses a token whose lifetime runs past an hour, so the
+            # 24-hour default never authenticates there and the operator only sees
+            # a bare auth failure (#248). Give those brokers a lifetime they accept
+            # unless a value was chosen for them, per broker or globally.
+            waev_default = _is_waev_host(host)
+
             renew_key = f"mqtt{broker_num}_jwt_renewal_interval"
             if config.has_option("PacketCapture", renew_key):
                 jwt_renewal_interval = config.getint("PacketCapture", renew_key)
+            elif waev_default and not global_renewal_set:
+                jwt_renewal_interval = WAEV_JWT_RENEWAL_INTERVAL
             else:
                 jwt_renewal_interval = global_jwt_renewal
 
             ttl_key = f"mqtt{broker_num}_jwt_ttl_seconds"
             if config.has_option("PacketCapture", ttl_key):
                 jwt_ttl_seconds = config.getint("PacketCapture", ttl_key)
+            elif waev_default and not global_ttl_set:
+                jwt_ttl_seconds = WAEV_JWT_TTL_SECONDS
             else:
                 jwt_ttl_seconds = global_jwt_ttl
 
+            if waev_default and (
+                jwt_ttl_seconds != global_jwt_ttl or jwt_renewal_interval != global_jwt_renewal
+            ):
+                self.logger.info(
+                    "MQTT broker %d (%s) is a waev.app host; using a %ds JWT TTL and %ds "
+                    "renewal instead of the defaults, which it rejects. Set "
+                    "mqtt%d_jwt_ttl_seconds to override.",
+                    broker_num, host, jwt_ttl_seconds, jwt_renewal_interval, broker_num,
+                )
+
             broker = {
                 "enabled": True,
-                "host": config.get("PacketCapture", server_key, fallback="localhost"),
+                "host": host,
                 "port": config.getint("PacketCapture", f"mqtt{broker_num}_port", fallback=1883),
                 "username": config.get("PacketCapture", f"mqtt{broker_num}_username", fallback=None),
                 "password": config.get("PacketCapture", f"mqtt{broker_num}_password", fallback=None),
@@ -742,6 +834,7 @@ class PacketCaptureService(BaseServicePlugin):
                 ),
                 "broker_num": broker_num,
                 "websocket_path": config.get("PacketCapture", f"mqtt{broker_num}_websocket_path", fallback="/mqtt"),
+                "keepalive": config.getint("PacketCapture", f"mqtt{broker_num}_keepalive", fallback=60),
                 "client_id": config.get("PacketCapture", f"mqtt{broker_num}_client_id", fallback=None),
                 "upload_packet_types": upload_packet_types,
                 "include_decoded": config.getboolean(
@@ -751,6 +844,9 @@ class PacketCaptureService(BaseServicePlugin):
                 ),
                 "jwt_renewal_interval": jwt_renewal_interval,
                 "jwt_ttl_seconds": jwt_ttl_seconds,
+                "jwt_reconnect_on_renew": config.getboolean(
+                    "PacketCapture", f"mqtt{broker_num}_jwt_reconnect_on_renew", fallback=True
+                ),
             }
 
             # Set default topic_prefix if not set
@@ -835,9 +931,26 @@ class PacketCaptureService(BaseServicePlugin):
         return iat, iat + ttl
 
     @staticmethod
-    def _utc_iso_timestamp() -> str:
-        """UTC ISO 8601 timestamp with Z suffix for broad consumer compatibility."""
-        return datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")
+    def _utc_iso_timestamp(moment: datetime | None = None) -> str:
+        """UTC ISO 8601 timestamp with Z suffix for broad consumer compatibility.
+
+        Pass ``moment`` to render an instant the caller already has, so every
+        time field in one payload agrees instead of straddling a second boundary.
+        """
+        return (moment or datetime.now(timezone.utc)).isoformat().replace("+00:00", "Z")
+
+    @staticmethod
+    def _disconnect_reason(rc: int) -> str:
+        """Describe an on_disconnect return code.
+
+        paho reports MQTT_ERR_* here, not CONNACK codes, so a bare number reads
+        as the wrong thing entirely: rc=2 is a protocol error, not "client
+        identifier rejected".
+        """
+        try:
+            return f"rc={rc}: {mqtt.error_string(rc)}"
+        except Exception:
+            return f"rc={rc}"
 
     @staticmethod
     def _jwt_ttl_log_phrase(ttl_seconds: int) -> str:
@@ -859,6 +972,10 @@ class PacketCaptureService(BaseServicePlugin):
         """
         return self.bot.meshcore if self.bot else None
 
+    @property
+    def mqtt_connected(self) -> bool:
+        return any(info.get("connected", False) for info in self.mqtt_clients)
+
     def is_healthy(self) -> bool:
         # Only check internal running state, not radio connection.
         # Radio disconnects are transient — the service resumes naturally
@@ -875,6 +992,9 @@ class PacketCaptureService(BaseServicePlugin):
         if not self.enabled:
             self.logger.info("Packet capture service is disabled")
             return
+
+        # stop() sets this; clear it so a restart's background loops actually run.
+        self.should_exit = False
 
         # Wait for bot to be connected (with timeout)
         max_wait = 30  # seconds
@@ -913,7 +1033,8 @@ class PacketCaptureService(BaseServicePlugin):
             # Give MQTT connections a moment to establish
             await asyncio.sleep(2)
             if self.mqtt_connected:
-                self.logger.info(f"MQTT connected to {len(self.mqtt_clients)} broker(s)")
+                count = sum(info["connected"] for info in self.mqtt_clients)
+                self.logger.info(f"MQTT connected to {count} broker(s)")
             else:
                 self.logger.warning("MQTT enabled but no brokers connected")
 
@@ -957,6 +1078,8 @@ class PacketCaptureService(BaseServicePlugin):
 
         # Disconnect MQTT
         for mqtt_client_info in self.mqtt_clients:
+            mqtt_client_info["generation"] = mqtt_client_info.get("generation", 0) + 1
+            self._set_mqtt_phase(mqtt_client_info, _MqttPhase.DISCONNECTED)
             try:
                 mqtt_client_info["client"].disconnect()
                 mqtt_client_info["client"].loop_stop()
@@ -966,6 +1089,8 @@ class PacketCaptureService(BaseServicePlugin):
             except Exception as e:
                 # Log unexpected errors but don't fail cleanup
                 self.logger.warning(f"Unexpected error disconnecting MQTT client: {e}")
+
+        self.mqtt_clients.clear()
 
         # Close output file
         if self.output_handle:
@@ -977,10 +1102,10 @@ class PacketCaptureService(BaseServicePlugin):
     def cleanup_event_subscriptions(self) -> None:
         """Clean up event subscriptions.
 
-        Clears local subscription tracking list.
+        Unsubscribes the handlers (a restart would otherwise publish every
+        packet twice) and clears the local tracking list.
         """
-        # Note: meshcore library handles subscription cleanup automatically
-        # This is mainly for tracking/logging
+        self._unsubscribe_all()
         self.event_subscriptions = []
 
     async def setup_event_handlers(self) -> None:
@@ -1000,8 +1125,8 @@ class PacketCaptureService(BaseServicePlugin):
             await self.handle_raw_data(event, metadata)
 
         # Subscribe to events (meshcore supports multiple subscribers)
-        self.meshcore.subscribe(EventType.RX_LOG_DATA, on_rx_log_data)
-        self.meshcore.subscribe(EventType.RAW_DATA, on_raw_data)
+        self._subscribe(self.meshcore, EventType.RX_LOG_DATA, on_rx_log_data)
+        self._subscribe(self.meshcore, EventType.RAW_DATA, on_raw_data)
 
         self.event_subscriptions = [(EventType.RX_LOG_DATA, on_rx_log_data), (EventType.RAW_DATA, on_raw_data)]
 
@@ -1162,8 +1287,12 @@ class PacketCaptureService(BaseServicePlugin):
         Returns:
             dict[str, Any]: Formatted packet dictionary.
         """
-        current_time = datetime.now()
-        timestamp = self._utc_iso_timestamp()
+        # One UTC instant for the whole payload. "time"/"date" mirror "timestamp"
+        # because the original script read them off the firmware log line, which
+        # runs on the device's UTC clock — rendering them in the host's local
+        # zone here reads downstream as clock skew of exactly the UTC offset.
+        current_time = datetime.now(timezone.utc)
+        timestamp = self._utc_iso_timestamp(current_time)
 
         # Remove 0x prefix if present
         clean_raw_hex = raw_hex.replace("0x", "").upper()
@@ -1212,7 +1341,7 @@ class PacketCaptureService(BaseServicePlugin):
             payload_len = str(max(0, packet_len - 1 - transport_bytes - 1 - path_bytes))
 
         # Get device name and public key
-        device_name = self._get_bot_name()
+        device_name = self._get_observer_name()
         if not device_name:
             device_name = "MeshCore Device"
 
@@ -1556,6 +1685,23 @@ class PacketCaptureService(BaseServicePlugin):
                 self.logger.debug(f"Decode error traceback: {traceback.format_exc()}")
             return None
 
+    def _get_observer_name(self) -> str:
+        """Get observer name for PacketCapture MQTT reporting.
+
+        Allows the observer/analyzer identity to differ from the
+        MeshCore RF node and bot name.
+        """
+        observer_name = self.bot.config.get(
+            "PacketCapture",
+            "observer_name",
+            fallback=""
+        ).strip()
+
+        if observer_name:
+            return observer_name
+
+        return self._get_bot_name()
+
     def _get_bot_name(self) -> str:
         """Get bot name from device or config.
 
@@ -1594,6 +1740,63 @@ class PacketCaptureService(BaseServicePlugin):
             return False
         return True
 
+    @staticmethod
+    def _set_mqtt_phase(info: dict[str, Any], phase: _MqttPhase) -> None:
+        info["phase"] = phase
+        # Keep the per-broker flag used by publishers in sync with the phase.
+        info["connected"] = phase is _MqttPhase.ONLINE
+        if info["connected"]:
+            info["down_since"] = None
+            info["stall_warned"] = False
+
+    def _bind_mqtt_callbacks(self, info: dict[str, Any]) -> None:
+        """Bind one network loop. A cycle reuses the client but retires its callbacks."""
+        loop = asyncio.get_running_loop()
+        generation = info["generation"]
+        cfg = info["config"]
+        host = cfg["host"]
+
+        def apply_event(client, connecting, rc):
+            # Check here, after the thread handoff, even for events queued before teardown.
+            if info["generation"] != generation or info["client"] is not client:
+                return
+            if connecting and rc == 0:
+                self._set_mqtt_phase(info, _MqttPhase.ONLINE)
+                tr = cfg.get("transport", "tcp").lower()
+                self.logger.info(f"✓ Connected to MQTT broker: {host}:{cfg['port']} ({tr})")
+                return
+
+            self._set_mqtt_phase(info, _MqttPhase.DISCONNECTED)
+            if connecting:
+                # CONNACK codes differ from the MQTT_ERR_* codes on disconnect.
+                error_messages = {
+                    1: "protocol version rejected",
+                    2: "client identifier rejected",
+                    3: "server unavailable",
+                    4: "bad username or password",
+                    5: "not authorized",
+                }
+                error_msg = error_messages.get(rc, f"unknown error ({rc})")
+                self.logger.error(f"✗ Failed to connect to MQTT broker {host}: {rc} ({error_msg})")
+            elif rc != 0:
+                self.logger.warning(f"Disconnected from MQTT broker {host} ({self._disconnect_reason(rc)})")
+            else:
+                self.logger.debug(f"Disconnected from MQTT broker {host}")
+
+        def dispatch(client, connecting, rc):
+            # Paho may deliver a final event as the asyncio loop closes.
+            with contextlib.suppress(RuntimeError):
+                loop.call_soon_threadsafe(apply_event, client, connecting, rc)
+
+        def on_connect(client, userdata, flags, rc, properties=None):
+            dispatch(client, True, rc)
+
+        def on_disconnect(client, userdata, rc, properties=None):
+            dispatch(client, False, rc)
+
+        info["client"].on_connect = on_connect
+        info["client"].on_disconnect = on_disconnect
+
     async def connect_mqtt_brokers(self) -> None:
         """Connect to MQTT brokers.
 
@@ -1615,7 +1818,11 @@ class PacketCaptureService(BaseServicePlugin):
                 if not client_id:
                     # Sanitize bot name for MQTT client ID (alphanumeric and hyphens only)
                     safe_name = "".join(c if c.isalnum() or c == "-" else "-" for c in bot_name)
-                    client_id = f"{safe_name}-packet-capture-{os.getpid()}"
+                    # The broker number keeps the ID distinct per broker. Two hosts that
+                    # share a session store — mqtt-a and mqtt-b of one cluster — evict
+                    # each other's session when both connect under the same ID, which
+                    # reads in the log as the two brokers flapping in lockstep.
+                    client_id = f"{safe_name}-packet-capture-{broker_config.get('broker_num', 1)}-{os.getpid()}"
 
                 # Create client based on transport type
                 transport = broker_config.get("transport", "tcp").lower()
@@ -1663,6 +1870,7 @@ class PacketCaptureService(BaseServicePlugin):
                 # Set username/password if provided
                 username = broker_config.get("username")
                 password = broker_config.get("password")
+                token_exp = None
 
                 if broker_config.get("use_auth_token"):
                     # Use auth token with audience if specified
@@ -1721,6 +1929,7 @@ class PacketCaptureService(BaseServicePlugin):
                         )
                         if token:
                             password = token
+                            token_exp = exp
                             ttl_phrase = self._jwt_ttl_log_phrase(ttl_used)
                             self.logger.debug(
                                 f"Created auth token for {broker_config['host']} "
@@ -1735,67 +1944,11 @@ class PacketCaptureService(BaseServicePlugin):
                 if username:
                     client.username_pw_set(username, password)
 
-                # Setup callbacks (resolve broker from mqtt_clients — avoid late-bound loop vars)
-                def on_connect(client, userdata, flags, rc, properties=None):
-                    cfg = None
-                    for mqtt_info in self.mqtt_clients:
-                        if mqtt_info["client"] == client:
-                            cfg = mqtt_info["config"]
-                            break
-                    if cfg is None:
-                        return
-                    tr = cfg.get("transport", "tcp").lower()
-                    host, port = cfg["host"], cfg["port"]
-                    if rc == 0:
-                        self.logger.info(f"✓ Connected to MQTT broker: {host}:{port} ({tr})")
-                        # Track connection per broker
-                        for mqtt_info in self.mqtt_clients:
-                            if mqtt_info["client"] == client:
-                                mqtt_info["connected"] = True
-                                break
-                        # Set global connected flag if any broker is connected
-                        self.mqtt_connected = any(m.get("connected", False) for m in self.mqtt_clients)
-                    else:
-                        # MQTT error codes: 0=success, 1=protocol, 2=client, 3=network, 4=transport, 5=auth
-                        error_messages = {
-                            1: "protocol version rejected",
-                            2: "client identifier rejected",
-                            3: "server unavailable",
-                            4: "bad username or password",
-                            5: "not authorized",
-                        }
-                        error_msg = error_messages.get(rc, f"unknown error ({rc})")
-                        self.logger.error(f"✗ Failed to connect to MQTT broker {host}: {rc} ({error_msg})")
-                        # Mark this broker as disconnected
-                        for mqtt_info in self.mqtt_clients:
-                            if mqtt_info["client"] == client:
-                                mqtt_info["connected"] = False
-                                break
-                        # Update global flag
-                        self.mqtt_connected = any(m.get("connected", False) for m in self.mqtt_clients)
-
-                def on_disconnect(client, userdata, rc, properties=None):
-                    # Mark this broker as disconnected
-                    for mqtt_info in self.mqtt_clients:
-                        if mqtt_info["client"] == client:
-                            mqtt_info["connected"] = False
-                            cfg = mqtt_info["config"]
-                            host = cfg["host"]
-                            if rc != 0:
-                                self.logger.warning(f"Disconnected from MQTT broker {host} (rc={rc})")
-                            else:
-                                self.logger.debug(f"Disconnected from MQTT broker {host}")
-                            break
-                    # Update global flag
-                    self.mqtt_connected = any(m.get("connected", False) for m in self.mqtt_clients)
-
-                client.on_connect = on_connect
-                client.on_disconnect = on_disconnect
-
                 # Connect
                 try:
                     host = broker_config["host"]
                     port = broker_config["port"]
+                    keepalive = int(broker_config.get("keepalive", 60))
 
                     # Validate hostname (basic check)
                     if not host or not host.strip():
@@ -1816,14 +1969,18 @@ class PacketCaptureService(BaseServicePlugin):
                         if self.debug:
                             self.logger.debug(f"Hostname resolution check for '{host}': {resolve_error}")
 
-                    # Add client to list BEFORE starting the loop, so callbacks can find it
-                    self.mqtt_clients.append(
-                        {
-                            "client": client,
-                            "config": broker_config,
-                            "connected": False,  # Track connection status per broker
-                        }
-                    )
+                    info = {
+                        "client": client,
+                        "config": broker_config,
+                        "generation": 0,
+                        "token_exp": token_exp,
+                        "down_since": None,
+                        "stall_warned": False,
+                        "cycle_lock": asyncio.Lock(),
+                    }
+                    self._set_mqtt_phase(info, _MqttPhase.CONNECTING)
+                    self._bind_mqtt_callbacks(info)
+                    self.mqtt_clients.append(info)
 
                     if transport == "websockets":
                         # WebSocket path already set via ws_set_options above
@@ -1833,9 +1990,9 @@ class PacketCaptureService(BaseServicePlugin):
                         )
                         # For WebSockets, connect without path parameter (path set via ws_set_options)
                         # Run connect in executor to avoid blocking the event loop
-                        loop = asyncio.get_event_loop()
+                        loop = asyncio.get_running_loop()
                         try:
-                            await loop.run_in_executor(None, client.connect, host, port, 60)
+                            await loop.run_in_executor(None, client.connect, host, port, keepalive)
                         except Exception as connect_error:
                             # Connection failed, but don't block - let loop_start handle retries
                             self.logger.debug(f"Initial connect() call failed (non-blocking): {connect_error}")
@@ -1844,15 +2001,19 @@ class PacketCaptureService(BaseServicePlugin):
                             f"Connecting to MQTT broker {host}:{port} via TCP (TLS: {broker_config.get('use_tls', False)})"
                         )
                         # Run connect in executor to avoid blocking the event loop
-                        loop = asyncio.get_event_loop()
+                        loop = asyncio.get_running_loop()
                         try:
-                            await loop.run_in_executor(None, client.connect, host, port, 60)
+                            await loop.run_in_executor(None, client.connect, host, port, keepalive)
                         except Exception as connect_error:
                             # Connection failed, but don't block - let loop_start handle retries
                             self.logger.debug(f"Initial connect() call failed (non-blocking): {connect_error}")
 
                     # Start network loop (non-blocking)
-                    client.loop_start()
+                    try:
+                        client.loop_start()
+                    except Exception:
+                        self._set_mqtt_phase(info, _MqttPhase.DISCONNECTED)
+                        raise
 
                     self.logger.info(f"MQTT connection initiated to {host}:{port} ({transport})")
 
@@ -2747,6 +2908,18 @@ class PacketCaptureService(BaseServicePlugin):
             except Exception as exc:
                 self.logger.debug(f"Error fetching radio stats: {exc}")
 
+            try:
+                packets_result = await self.meshcore.commands.get_stats_packets()
+                if packets_result and packets_result.type == EventType.STATS_PACKETS and packets_result.payload:
+                    stats_payload.update(packets_result.payload)
+                    # Aliases meshcore-packet-capture publishes
+                    stats_payload["packets_sent"] = packets_result.payload["sent"]
+                    stats_payload["packets_received"] = packets_result.payload["recv"]
+                elif packets_result and packets_result.type == EventType.ERROR:
+                    self.logger.debug(f"Packet stats unavailable: {packets_result.payload}")
+            except Exception as exc:
+                self.logger.debug(f"Error fetching packet stats: {exc}")
+
             if stats_payload:
                 self.latest_stats = stats_payload
                 self.last_stats_fetch = time.time()
@@ -2767,7 +2940,7 @@ class PacketCaptureService(BaseServicePlugin):
         firmware_info = await self.get_firmware_info()
 
         # Get device name and public key
-        device_name = self._get_bot_name()
+        device_name = self._get_observer_name()
         if not device_name:
             device_name = "MeshCore Device"
 
@@ -2878,14 +3051,21 @@ class PacketCaptureService(BaseServicePlugin):
             except Exception as e:
                 self.logger.error(f"Error publishing status to MQTT: {e}")
 
-    async def _renew_mqtt_auth_token(self, mqtt_client_info: dict[str, Any]) -> None:
-        """Mint a new auth token and apply it to one MQTT client (per-broker TTL)."""
+    async def _renew_mqtt_auth_token(self, mqtt_client_info: dict[str, Any]) -> bool:
+        """Mint a new auth token and apply it to one MQTT client (per-broker TTL).
+
+        Only updates the credentials used by the next CONNECT; it does not touch
+        the socket, so it is safe to call while paho's network thread is running.
+
+        Returns:
+            bool: True if a new token was minted and applied.
+        """
         config = mqtt_client_info["config"]
         client = mqtt_client_info["client"]
         broker_host = config.get("host", "unknown")
 
         if not config.get("use_auth_token"):
-            return
+            return False
 
         self.logger.debug(f"Renewing auth token for MQTT broker {broker_host}...")
 
@@ -2907,7 +3087,7 @@ class PacketCaptureService(BaseServicePlugin):
 
         if not device_public_key_hex:
             self.logger.warning(f"No device public key available for token renewal (broker: {broker_host})")
-            return
+            return False
 
         token_audience = config.get("token_audience") or broker_host
         username = f"v1_{device_public_key_hex.upper()}"
@@ -2933,12 +3113,14 @@ class PacketCaptureService(BaseServicePlugin):
 
             if token:
                 client.username_pw_set(username, token)
+                mqtt_client_info["token_exp"] = exp
                 ttl_phrase = self._jwt_ttl_log_phrase(ttl_used)
                 self.logger.info(f"✓ Renewed auth token for MQTT broker {broker_host} (TTL {ttl_phrase})")
-            else:
-                self.logger.warning(f"Failed to renew auth token for MQTT broker {broker_host}")
+                return True
+            self.logger.warning(f"Failed to renew auth token for MQTT broker {broker_host}")
         except Exception as e:
             self.logger.error(f"Error renewing token for MQTT broker {broker_host}: {e}")
+        return False
 
     async def jwt_renewal_scheduler_for_client(self, mqtt_client_info: dict[str, Any]) -> None:
         """Background task: renew JWT on one broker every config jwt_renewal_interval seconds."""
@@ -2955,7 +3137,21 @@ class PacketCaptureService(BaseServicePlugin):
                     break
                 if not config.get("use_auth_token"):
                     continue
-                await self._renew_mqtt_auth_token(mqtt_client_info)
+                generation = mqtt_client_info.get("generation", 0)
+                cycling = mqtt_client_info["cycle_lock"].locked()
+                renewed = await self._renew_mqtt_auth_token(mqtt_client_info)
+                # username_pw_set only affects the next CONNECT, so without this the
+                # session keeps running on the token it was opened with. Brokers that
+                # enforce the JWT's exp then evict us mid-stream (issue #248); cycling
+                # here turns that into one clean, scheduled reconnect instead.
+                if (
+                    renewed
+                    and not cycling
+                    and generation == mqtt_client_info.get("generation", 0)
+                    and config.get("jwt_reconnect_on_renew", True)
+                    and mqtt_client_info["client"].is_connected()
+                ):
+                    await self._cycle_mqtt_client(mqtt_client_info, "auth token renewed")
             except asyncio.CancelledError:
                 break
             except Exception as e:
@@ -2988,16 +3184,171 @@ class PacketCaptureService(BaseServicePlugin):
                 self.logger.error(f"Error in health check loop: {e}")
                 await asyncio.sleep(60)
 
-    async def mqtt_reconnection_monitor(self) -> None:
-        """Proactive MQTT reconnection monitor - checks and reconnects disconnected brokers.
+    async def _cycle_mqtt_client(self, mqtt_client_info: dict[str, Any], reason: str) -> bool:
+        """Take one MQTT client down and bring it back up, serialized.
 
-        Periodically checks connectivity of all configured MQTT brokers and attempts
-        reconnection if disconnected.
+        The steps must not overlap. disconnect() lets paho's network thread wind
+        down cleanly, loop_stop() joins it, and only then is it safe for this
+        thread to drive reconnect(). Calling reconnect() while that thread is
+        still running is what produces two sockets on one client.
+
+        Returns:
+            bool: True if the client is connected when this returns.
+        """
+        client = mqtt_client_info["client"]
+        broker_host = mqtt_client_info["config"].get("host", "unknown")
+
+        async def run_step(method):
+            # Canceling the waiter cannot stop a running executor call. Keep the
+            # lock until the worker finishes so shutdown cannot race the socket.
+            future = asyncio.get_running_loop().run_in_executor(None, method)
+            try:
+                await asyncio.shield(future)
+            except asyncio.CancelledError:
+                with contextlib.suppress(Exception):
+                    await future
+                self._set_mqtt_phase(mqtt_client_info, _MqttPhase.DISCONNECTED)
+                raise
+
+        # Never queue another teardown behind an active one. The uncontended
+        # asyncio lock acquisition does not yield between the check and claim.
+        lock = mqtt_client_info["cycle_lock"]
+        if lock.locked() or self.should_exit:
+            return False
+
+        async with lock:
+            mqtt_client_info["generation"] = mqtt_client_info.get("generation", 0) + 1
+            self._set_mqtt_phase(mqtt_client_info, _MqttPhase.CYCLING)
+            self.logger.info(f"Cycling MQTT connection to {broker_host} ({reason})")
+            try:
+                await run_step(client.disconnect)
+            except Exception as e:
+                self.logger.debug(f"disconnect() during cycle of {broker_host}: {e}")
+            try:
+                await run_step(client.loop_stop)
+            except Exception as e:
+                self.logger.debug(f"loop_stop() during cycle of {broker_host}: {e}")
+                self._set_mqtt_phase(mqtt_client_info, _MqttPhase.DISCONNECTED)
+                return False
+
+            self._bind_mqtt_callbacks(mqtt_client_info)
+            self._set_mqtt_phase(mqtt_client_info, _MqttPhase.CONNECTING)
+            try:
+                await run_step(client.reconnect)
+            except Exception as e:
+                # Not fatal: loop_start() below hands the retries back to paho.
+                self.logger.debug(f"reconnect() during cycle of {broker_host} failed: {e}")
+
+            try:
+                client.loop_start()
+            except Exception as e:
+                self._set_mqtt_phase(mqtt_client_info, _MqttPhase.DISCONNECTED)
+                self.logger.warning(f"Could not restart network loop for {broker_host}: {e}")
+                return False
+
+            # CONNACK arrives on the network thread; give it a moment to land.
+            await asyncio.sleep(2)
+            connected = client.is_connected() and self._loop_thread_alive(client)
+            self._set_mqtt_phase(mqtt_client_info, _MqttPhase.ONLINE if connected else _MqttPhase.DISCONNECTED)
+            if connected:
+                self.logger.info(f"✓ Reconnected to MQTT broker {broker_host}")
+            else:
+                self.logger.debug(f"Cycle of {broker_host} did not connect yet; paho will keep retrying")
+            return connected
+
+    @staticmethod
+    def _loop_thread_alive(client) -> bool:
+        """Whether paho's network thread is still running for this client.
+
+        While it lives, that thread owns reconnection and nothing else may drive
+        the socket. Reading the private attribute is deliberate: paho 1.x exposes
+        no public equivalent, and guessing wrong here is what caused the storm.
+        """
+        thread = getattr(client, "_thread", None)
+        if thread is None:
+            return False
+        try:
+            return bool(thread.is_alive())
+        except Exception:
+            return True
+
+    # How long a broker may stay down before the log says so at warning level.
+    MQTT_STALL_WARN_AFTER = 300
+    # Refresh the token this far ahead of its expiry, so paho's next retry carries
+    # a credential the broker will still accept.
+    MQTT_TOKEN_REFRESH_MARGIN = 120
+
+    async def _check_mqtt_client(self, mqtt_client_info: dict[str, Any], now: float) -> None:
+        """One watchdog pass over a single client.
+
+        Observes, keeps the auth token fresh for paho's next attempt, and
+        intervenes only when paho's network thread is gone. It must never call
+        connect()/reconnect() while that thread is alive.
+        """
+        client = mqtt_client_info["client"]
+        config = mqtt_client_info["config"]
+        broker_host = config.get("host", "unknown")
+
+        if mqtt_client_info["cycle_lock"].locked():
+            return
+        if client.is_connected() and self._loop_thread_alive(client):
+            self._set_mqtt_phase(mqtt_client_info, _MqttPhase.ONLINE)
+            return
+
+        self._set_mqtt_phase(mqtt_client_info, _MqttPhase.DISCONNECTED)
+        down_since = mqtt_client_info.get("down_since")
+        if down_since is None:
+            down_since = now
+            mqtt_client_info["down_since"] = down_since
+        downtime = now - down_since
+
+        # Keep the credential valid so paho's retries can succeed. This only sets
+        # the fields used by the next CONNECT; it does not touch the socket, so it
+        # is safe alongside the network thread.
+        if config.get("use_auth_token"):
+            token_exp = mqtt_client_info.get("token_exp")
+            if token_exp is None or token_exp - now < self.MQTT_TOKEN_REFRESH_MARGIN:
+                generation = mqtt_client_info.get("generation", 0)
+                await self._renew_mqtt_auth_token(mqtt_client_info)
+                # A callback or another cycle may have resolved this outage
+                # while the device was signing the token.
+                if (
+                    generation != mqtt_client_info.get("generation", 0)
+                    or mqtt_client_info["phase"] is _MqttPhase.ONLINE
+                ):
+                    return
+
+        if self._loop_thread_alive(client):
+            # paho is retrying with backoff. Say so once when the outage stops
+            # looking transient, then stay quiet.
+            if downtime >= self.MQTT_STALL_WARN_AFTER and not mqtt_client_info.get("stall_warned"):
+                self.logger.warning(
+                    f"MQTT broker {broker_host} has been disconnected for "
+                    f"{int(downtime // 60)}m; paho is still retrying"
+                )
+                mqtt_client_info["stall_warned"] = True
+            elif self.debug:
+                self.logger.debug(
+                    f"MQTT broker {broker_host} disconnected for {int(downtime)}s (paho retrying)"
+                )
+            return
+
+        # No network thread: nothing is retrying, so this one is ours to fix.
+        self.logger.info(f"MQTT network loop for {broker_host} is not running, restarting it")
+        await self._cycle_mqtt_client(mqtt_client_info, "network loop stopped")
+
+    async def mqtt_reconnection_monitor(self) -> None:
+        """Watch the MQTT clients and recover only what paho cannot recover itself.
+
+        paho owns reconnection here: reconnect_delay_set() plus loop_start() give
+        each client a network thread that retries with backoff. This loop must not
+        call connect()/reconnect() alongside that thread — two threads driving one
+        client's socket produce duplicate CONNACKs, spurious protocol errors, and a
+        fixed-interval retry that flattens paho's backoff into a storm (issue #248).
         """
         if not self.mqtt_enabled:
             return
 
-        # Reconnection check interval (check every 30 seconds)
         check_interval = 30
 
         while not self.should_exit:
@@ -3007,102 +3358,15 @@ class PacketCaptureService(BaseServicePlugin):
                 if not self.mqtt_clients:
                     continue
 
-                # Check each broker's connection status
+                now = time.time()
                 for mqtt_client_info in self.mqtt_clients:
-                    client = mqtt_client_info["client"]
-                    config = mqtt_client_info["config"]
-                    broker_host = config.get("host", "unknown")
-
-                    # Check if client is connected
-                    if not client.is_connected():
-                        # Client is disconnected - attempt reconnection
-                        try:
-                            self.logger.info(f"MQTT broker {broker_host} is disconnected, attempting reconnection...")
-
-                            # If using auth tokens, try to renew the token before reconnecting
-                            if config.get("use_auth_token"):
-                                # Get device's public key for username
-                                device_public_key_hex = None
-                                if self.meshcore and hasattr(self.meshcore, "self_info"):
-                                    try:
-                                        self_info = self.meshcore.self_info
-                                        if isinstance(self_info, dict):
-                                            device_public_key_hex = self_info.get("public_key", "")
-                                        elif hasattr(self_info, "public_key"):
-                                            device_public_key_hex = self_info.public_key
-
-                                        # Convert to hex string if bytes
-                                        if isinstance(device_public_key_hex, bytes):
-                                            device_public_key_hex = device_public_key_hex.hex()
-                                        elif isinstance(device_public_key_hex, bytearray):
-                                            device_public_key_hex = bytes(device_public_key_hex).hex()
-                                    except Exception:
-                                        pass
-
-                                if device_public_key_hex:
-                                    # Create new auth token
-                                    token_audience = config.get("token_audience") or broker_host
-                                    username = f"v1_{device_public_key_hex.upper()}"
-
-                                    use_device = (
-                                        self.auth_token_method == "device"
-                                        and self.meshcore
-                                        and self.meshcore.is_connected
-                                    )
-                                    meshcore_for_key_fetch = (
-                                        self.meshcore if self.meshcore and self.meshcore.is_connected else None
-                                    )
-
-                                    try:
-                                        iat, exp = self._auth_token_iat_exp(config)
-                                        token = await create_auth_token_async(
-                                            meshcore_instance=meshcore_for_key_fetch,
-                                            public_key_hex=device_public_key_hex,
-                                            private_key_hex=self.private_key_hex,
-                                            iata=self.global_iata,
-                                            timestamp=iat,
-                                            audience=token_audience,
-                                            exp=exp,
-                                            owner_public_key=self.owner_public_key,
-                                            owner_email=self.owner_email,
-                                            use_device=use_device,
-                                        )
-                                        if token:
-                                            # Update credentials
-                                            client.username_pw_set(username, token)
-                                            self.logger.debug(
-                                                f"Renewed auth token for {broker_host} before reconnection"
-                                            )
-                                    except Exception as e:
-                                        self.logger.debug(f"Error renewing auth token for {broker_host}: {e}")
-
-                            # Attempt reconnection (non-blocking to avoid blocking event loop)
-                            config["host"]
-                            config["port"]
-                            loop = asyncio.get_event_loop()
-                            try:
-                                await loop.run_in_executor(None, client.reconnect)
-                            except Exception as reconnect_error:
-                                # Reconnection failed, but don't block - will retry on next cycle
-                                self.logger.debug(f"Reconnect() call failed (non-blocking): {reconnect_error}")
-
-                            # Give it a moment to connect
-                            await asyncio.sleep(2)
-
-                            # Check if reconnection succeeded
-                            if client.is_connected():
-                                self.logger.info(f"✓ Successfully reconnected to MQTT broker {broker_host}")
-                                mqtt_client_info["connected"] = True
-                                # Update global flag
-                                self.mqtt_connected = any(m.get("connected", False) for m in self.mqtt_clients)
-                            else:
-                                if self.debug:
-                                    self.logger.debug(
-                                        f"Reconnection attempt to {broker_host} still in progress or failed"
-                                    )
-
-                        except Exception as e:
-                            self.logger.debug(f"Error attempting MQTT reconnection to {broker_host}: {e}")
+                    try:
+                        await self._check_mqtt_client(mqtt_client_info, now)
+                    except asyncio.CancelledError:
+                        raise
+                    except Exception as e:
+                        host = mqtt_client_info["config"].get("host", "unknown")
+                        self.logger.debug(f"Error checking MQTT broker {host}: {e}")
 
             except asyncio.CancelledError:
                 break

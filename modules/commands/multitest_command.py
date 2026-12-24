@@ -9,12 +9,14 @@ import re
 import time
 from collections import defaultdict
 from dataclasses import dataclass
-from typing import Literal, Optional
+from typing import Any, Literal, Optional
 
 CondensePathsMode = Literal["off", "flat", "nested"]
 
 from ..models import MeshMessage
-from ..utils import calculate_packet_hash, parse_path_string
+from ..response_template import format_piped_template_async
+from ..template_reference import MESSAGE_PLACEHOLDERS, template_spec
+from ..utils import calculate_packet_hash, decode_escape_sequences, parse_path_string
 from .base_command import BaseCommand
 
 _BRANCH_INTER = "\u251c"  # ├ (intermediate branch)
@@ -76,59 +78,8 @@ def _tree_branch_lines_flat(suffixes: list[str]) -> list[str]:
     return out
 
 
-def _grouped_suffix_line_specs(non_empty: list[list[str]]) -> list[tuple[str, str]]:
-    """Build (line_kind, text) rows: group by first hop, then longest in-group prefix on the head line.
-
-    So paths 96,e0 / 96,e0,01 / … share head '96,e0' and nest 01, … instead of head '96' with
-    misleading 'e0' as if it were the only endpoint under that branch.
-
-    kind "end": path that ends exactly at inner_lcp (shorter alternate route) — top-level branch
-    with the same text as head, listed so every collected suffix appears as an endpoint.
-    """
-    by_first: dict[str, list[list[str]]] = defaultdict(list)
-    for suf in non_empty:
-        by_first[suf[0]].append(suf[1:])
-
-    specs: list[tuple[str, str]] = []
-    for ft in sorted(by_first.keys()):
-        rests = by_first[ft]
-        full_sufs = [[ft, *r] for r in rests]
-        if len(full_sufs) == 1:
-            specs.append(("head", ",".join(full_sufs[0])))
-            continue
-        inner_lcp = _longest_common_prefix(full_sufs)
-        head_text = ",".join(inner_lcp)
-        remainders = [s[len(inner_lcp) :] for s in full_sufs]
-        has_exact = any(len(r) == 0 for r in remainders)
-        nested = sorted((r for r in remainders if r), key=lambda x: ",".join(x))
-        if not nested:
-            specs.append(("head", head_text))
-            continue
-        specs.append(("head", head_text))
-        for rem in nested:
-            specs.append(("nest", ",".join(rem)))
-        if has_exact:
-            specs.append(("end", head_text))
-    return specs
-
-
-def _apply_tee_prefixes(specs: list[tuple[str, str]]) -> list[str]:
-    """Assign ├/└ from flattened order; nested rows use 　 before ├/└. Only the final row uses └."""
-    n = len(specs)
-    out: list[str] = []
-    for i, (kind, text) in enumerate(specs):
-        last = i == n - 1
-        if kind in ("head", "end"):
-            p = _BRANCH_LAST if last else _BRANCH_INTER
-            out.append(f"{p} {text}")
-        else:
-            p = _BRANCH_LAST if last else _BRANCH_INTER
-            out.append(f"{_INDENT_NEST}{p} {text}")
-    return out
-
-
 def _apply_tee_prefixes_flat(specs: list[tuple[str, str]]) -> list[str]:
-    """Like `_apply_tee_prefixes` but nested rows use └ when the next row is a new top branch (head/end)."""
+    """Prefix tree rows with ├/└; nested rows use └ when the next row starts a new top branch (head/end)."""
     n = len(specs)
     out: list[str] = []
     for i, (kind, text) in enumerate(specs):
@@ -142,19 +93,6 @@ def _apply_tee_prefixes_flat(specs: list[tuple[str, str]]) -> list[str]:
             p = _BRANCH_INTER if nest_continues else _BRANCH_LAST
             out.append(f"{_INDENT_NEST}{p} {text}")
     return out
-
-
-def _format_suffix_branch_lines(suffix_tokens: list[list[str]]) -> list[str]:
-    """Format suffixes after display LCP: group by first hop, in-group LCP on head, nest tails indented with U+3000."""
-    non_empty = [s for s in suffix_tokens if s]
-    if not non_empty:
-        return []
-
-    if len(non_empty) == 1:
-        return _tree_branch_lines_flat([",".join(non_empty[0])])
-
-    specs = _grouped_suffix_line_specs(non_empty)
-    return _apply_tee_prefixes(specs)
 
 
 def _flat_suffix_specs(acc: list[str], tails: list[list[str]]) -> list[tuple[str, str]]:
@@ -284,54 +222,8 @@ def _cluster_head(common: str, suffix_tokens: list[list[str]]) -> str:
     return f"{common} {_BRANCH_CORNER}"
 
 
-def _format_path_cluster(token_lists: list[list[str]], use_brackets: bool) -> list[str]:
-    """Format a cluster into condensed lines (common prefix + ┐ + ├/└, nested tails indented with 　).
-
-    The shared path line ends with ┐ (U+2510) when branch lines follow. Suffixes are grouped by
-    their first hop after the display LCP; within a group, the longest common prefix of all
-    suffixes in that group is one ├ line, then 　├/　└ for each distinct tail. The last line of the
-    block uses └ at top level or 　└ when nested.
-
-    If one path stops exactly where another continues, the displayed LCP is shortened so the shared
-    segment is not mistaken for a single endpoint (e.g. only └ tail after a full shorter path).
-
-    Every path in token_lists is represented (no prefix paths dropped as ``...``).
-    """
-    token_lists = [t for t in token_lists if t]
-    if not token_lists:
-        return []
-    if len(token_lists) == 1:
-        s = ",".join(token_lists[0])
-        return [f"[{s}]"] if use_brackets else [s]
-
-    raw_lcp = _longest_common_prefix(token_lists)
-    lcp = _shrink_display_lcp(token_lists, raw_lcp)
-
-    if len(lcp) > 0:
-        suffix_tokens = [t[len(lcp) :] for t in token_lists]
-        common = ",".join(lcp)
-        branch_lines = _format_suffix_branch_lines(suffix_tokens)
-        if branch_lines:
-            lines = [_cluster_head(common, suffix_tokens)]
-            lines.extend(branch_lines)
-        else:
-            lines = [common]
-        return lines
-
-    groups: dict[str, list[list[str]]] = {}
-    for t in token_lists:
-        groups.setdefault(t[0], []).append(t)
-
-    lines: list[str] = []
-    multi = len(groups) > 1
-    for ft in sorted(groups.keys()):
-        sub_lines = _format_path_cluster(groups[ft], use_brackets=multi)
-        lines.extend(sub_lines)
-    return lines
-
-
 def _format_path_cluster_flat(token_lists: list[list[str]], use_brackets: bool) -> list[str]:
-    """Like `_format_path_cluster` but suffix rows use the flat layout (full paths per branch when possible)."""
+    """Format paths sharing a first hop as one cluster, suffix rows in the flat layout (full paths per branch when possible)."""
     token_lists = [t for t in token_lists if t]
     if not token_lists:
         return []
@@ -554,6 +446,52 @@ def _parse_condense_paths_mode(raw: object) -> CondensePathsMode:
     return "flat"
 
 
+TemplateEngine = Literal["piped", "format"]
+
+# response_format was plain str.format until it learned the piped syntax, and
+# stored templates must keep rendering exactly as they did. So the piped engine
+# is opt-in by syntax: a template takes it only when it uses something str.format
+# cannot, a ``|filter`` chain or a ``{"quoted literal"}``, and nothing that only
+# str.format understands. Everything else renders the old way.
+_PIPED_SYNTAX_RE = re.compile(r'\{\s*(?:"|[A-Za-z_]\w*\s*\|)')
+# What only str.format (and its unicode_escape decoding) reads: {{ and }} for a
+# literal brace, a format spec or conversion ({path_count:03d}, {paths!r}),
+# field access ({sender[0]}, {sender.x}), and \uXXXX-style escapes.
+_LEGACY_SYNTAX_RE = re.compile(r'\{\{|\}\}|\{\s*[A-Za-z_]\w*\s*[:!\[.]|\\[uUxN]')
+
+
+def _template_engine(template: str) -> TemplateEngine:
+    """Which engine renders a raw (undecoded) ``response_format``.
+
+    ``piped`` only for a template that uses piped syntax and no legacy syntax;
+    a template mixing the two stays on ``str.format``, which is what rendered it
+    before and which sends the default reply when it cannot.
+    """
+    if _PIPED_SYNTAX_RE.search(template) and not _LEGACY_SYNTAX_RE.search(template):
+        return "piped"
+    return "format"
+
+
+def _mixes_template_syntax(template: str) -> bool:
+    """True when a template uses both piped and legacy-only syntax."""
+    return bool(_PIPED_SYNTAX_RE.search(template) and _LEGACY_SYNTAX_RE.search(template))
+
+
+def _decode_legacy_escapes(text: str) -> str:
+    """Decode escapes the way the ``str.format`` response_format always has.
+
+    That route reads ``\\n``, ``\\t``, ``\\uXXXX`` and the rest of Python's
+    escapes. It used to encode to latin-1 strictly, which raised on any other
+    character, so one emoji left every ``\\n`` in the template literal;
+    ``backslashreplace`` turns such a character into an escape that the decode
+    step turns straight back, and leaves latin-1 text exactly as before.
+    """
+    try:
+        return text.encode("latin-1", "backslashreplace").decode("unicode_escape")
+    except UnicodeDecodeError:
+        return text
+
+
 @dataclass
 class MultitestSession:
     """Represents an active multitest listening session"""
@@ -572,6 +510,8 @@ class MultitestCommand(BaseCommand):
 
     # Plugin metadata
     name = "multitest"
+    honors_skip_channel_check = False
+    enabled_attr = "multitest_enabled"
     keywords = ['multitest', 'mt']
     description = "Listens for 6 seconds and collects all unique paths from incoming messages"
     category = "meshcore_info"
@@ -581,11 +521,30 @@ class MultitestCommand(BaseCommand):
     usage = "multitest"
     examples = ["multitest", "mt"]
 
+    # Reply used when response_format is blank. Rendered through the same piped
+    # engine as a configured template, so the two cannot drift apart.
+    DEFAULT_FORMAT = "Paths({path_count}):\n{paths}"
+
     # Web-viewer settings schema (see modules/settings_schema.py)
     settings_schema = [
         {"key": "response_format", "label": "Response format", "type": "str",
          "default": "",
-         "help": "Result template. Fields: {sender}, {path_count}, {paths}, {listening_duration}. Empty = default."},
+         "help": "Result template. Empty = default.",
+         "template": template_spec(
+             "piped",
+             MESSAGE_PLACEHOLDERS + ("path_count", "paths", "listening_duration"),
+             notes=[
+                 "The message placeholders describe the triggering message, the one "
+                 "whose packet the bot listened for.",
+                 "Filters and quoted literals switch the template to the piped engine. "
+                 "Without them it renders with str.format, as it always has: {{ }} and "
+                 "format specs such as {path_count:03d} work, and an unknown placeholder "
+                 "sends the default reply. The two can't be mixed.",
+                 "\\n starts a new line.",
+             ],
+             blank_default=DEFAULT_FORMAT,
+             preview="multitest",
+         )},
         {"key": "condense_paths", "label": "Path layout", "type": "enum",
          "options": [
              {"value": "true", "label": "Condensed tree (default)"},
@@ -594,6 +553,12 @@ class MultitestCommand(BaseCommand):
          ],
          "default": "true",
          "help": "How collected paths are displayed."},
+        {"key": "require_path_bytes_greater_or_equal_to", "label": "Require path bytes ≥", "type": "int",
+         "min": 0, "max": 3, "default": 0,
+         "help": "Only respond when the path's total size is at least 2 bytes (2) or exactly 3 bytes (3), counting every hop. 0/1 = allow all."},
+        {"key": "require_path_bytes_failure_response", "label": "Path-byte reject reply", "type": "str",
+         "default": "",
+         "help": "Reply when rejected by the path-byte requirement. Empty = silent reject."},
     ]
 
     def __init__(self, bot):
@@ -612,32 +577,27 @@ class MultitestCommand(BaseCommand):
             self._execution_lock = asyncio.Lock()
         return self._execution_lock
 
-    def can_execute(self, message: MeshMessage, skip_channel_check: bool = False) -> bool:
-        """Check if this command can be executed with the given message.
-
-        Args:
-            message: The message triggering the command.
-
-        Returns:
-            bool: True if command is enabled and checks pass, False otherwise.
-        """
-        if not self.multitest_enabled:
-            return False
-        return super().can_execute(message)
-
     def _load_config(self):
         """Load configuration for multitest command"""
         response_format = self.get_config_value('Multitest_Command', 'response_format', fallback='')
+        # Which engine renders the template; see _template_engine.
+        self.response_engine: TemplateEngine = "piped"
         if response_format and response_format.strip():
             # Strip quotes if present (config parser may add them)
             response_format = self._strip_quotes_from_config(response_format).strip()
-            # Decode escape sequences (e.g., \n -> newline)
-            try:
-                # Use encode/decode to convert escape sequences to actual characters
-                self.response_format = response_format.encode('latin-1').decode('unicode_escape')
-            except (UnicodeDecodeError, UnicodeEncodeError):
-                # If decoding fails, use as-is (fallback)
-                self.response_format = response_format
+            self.response_engine = _template_engine(response_format)
+            if _mixes_template_syntax(response_format):
+                self.logger.warning(
+                    "[Multitest_Command] response_format mixes |filters or quoted literals "
+                    "with str.format-only syntax ({{ }}, a format spec such as {path_count:03d}, "
+                    "or a \\u escape); rendering it with str.format as before, which cannot "
+                    "read the filters"
+                )
+            if self.response_engine == "piped":
+                # Decoded like every other piped response template.
+                self.response_format = decode_escape_sequences(response_format)
+            else:
+                self.response_format = _decode_legacy_escapes(response_format)
         else:
             self.response_format = None  # Use default format
 
@@ -651,27 +611,8 @@ class MultitestCommand(BaseCommand):
         """True when any condensed layout is enabled (flat or nested)."""
         return self.condense_paths_mode != "off"
 
-    def get_help_text(self) -> str:
+    def get_help_text(self, message: MeshMessage | None = None) -> str:
         return self.translate('commands.multitest.help', fallback="Listens for 6 seconds and collects all unique paths from incoming messages")
-
-    def matches_keyword(self, message: MeshMessage) -> bool:
-        """Check if message matches multitest keyword"""
-        content_lower = self.cleanup_message_for_matching(message)
-
-        # Check for exact match or keyword followed by space
-        for keyword in self.keywords:
-            if content_lower == keyword or content_lower.startswith(keyword + ' '):
-                return True
-
-        # Check for variants: "mt long", "mt xlong", "multitest long", "multitest xlong"
-        if content_lower.startswith('mt ') or content_lower.startswith('multitest '):
-            parts = content_lower.split()
-            if len(parts) >= 2 and parts[0] in ['mt', 'multitest']:
-                variant = parts[1]
-                if variant in ['long', 'xlong']:
-                    return True
-
-        return False
 
     def extract_path_from_rf_data(self, rf_data: dict) -> Optional[str]:
         """Extract path in prefix string format from RF data routing_info.
@@ -974,6 +915,57 @@ class MultitestCommand(BaseCommand):
         except Exception as e:
             self.logger.debug(f"Error scanning recent RF data for user {session.user_id}: {e}")
 
+    async def _render_reply(
+        self,
+        message: MeshMessage,
+        template: str,
+        *,
+        paths_text: str,
+        path_count: int,
+        listening_duration: int,
+        engine: TemplateEngine = "piped",
+    ) -> str:
+        """Render the result template.
+
+        Both engines take every standard message field (``{packet_hash}``,
+        ``{path}``, ``{hops}``, ``{snr}``, ...) describing the *triggering*
+        message, plus this command's ``{path_count}``, ``{paths}`` and
+        ``{listening_duration}``.
+
+        ``format`` is ``str.format``, as response_format always was: ``{{ }}``
+        and format specs work, and a template it cannot render (an unknown
+        placeholder, a bad spec) sends the default reply instead.
+
+        ``piped`` is the engine of the test reply and the path reply prefix, with
+        its ``|filter`` chains; an unknown placeholder renders as nothing there.
+        It runs off the event loop, because a ``shorten`` filter makes a blocking
+        HTTP call that rendered inline would stall radio RX and every other
+        handler for its whole timeout.
+        """
+        default = f"Paths({path_count}):\n{paths_text}"
+        try:
+            fields: dict[str, Any] = self.get_standard_placeholder_fields(message)
+            fields.update({
+                'sender': message.sender_id or "Unknown",
+                'path_count': path_count,
+                'paths': paths_text,
+                'listening_duration': listening_duration,
+            })
+            if engine == "format":
+                return template.format(**fields)
+            return await format_piped_template_async(
+                template,
+                {k: str(v) for k, v in fields.items()},
+                message=message,
+                logger=self.logger,
+                config=self.bot.config,
+                prefix_hex_chars=getattr(self.bot, 'prefix_hex_chars', 2),
+            )
+        except (KeyError, ValueError, IndexError, AttributeError) as e:
+            # Fall back to the plain path list rather than dropping the reply.
+            self.logger.debug(f"Error formatting multitest response: {e}, using default format")
+            return default
+
     async def execute(self, message: MeshMessage) -> bool:
         """Execute the multitest command"""
         user_id = message.sender_id or "unknown"
@@ -996,27 +988,16 @@ class MultitestCommand(BaseCommand):
             self.record_execution(user_id)
 
             # Determine listening duration based on command variant
-            content = message.content.strip()
-            if content.startswith('!'):
-                content = content[1:].strip()
-
-            content_lower = content.lower()
+            _trigger, args = self.split_trigger_and_args(message.content)
             listening_duration = 6.0  # Default
-            # Check for variants: "mt long", "mt xlong", "multitest long", "multitest xlong"
-            if content_lower.startswith('mt ') or content_lower.startswith('multitest '):
-                parts = content_lower.split()
-                if len(parts) >= 2 and parts[0] in ['mt', 'multitest']:
-                    variant = parts[1]
-                    if variant == 'long':
-                        listening_duration = 10.0
-                        self.logger.info(f"Multitest command (long) executed by {user_id} - starting 10 second listening window")
-                    elif variant == 'xlong':
-                        listening_duration = 14.0
-                        self.logger.info(f"Multitest command (xlong) executed by {user_id} - starting 14 second listening window")
-                    else:
-                        self.logger.info(f"Multitest command executed by {user_id} - starting 6 second listening window")
-                else:
-                    self.logger.info(f"Multitest command executed by {user_id} - starting 6 second listening window")
+            # Variants: "<trigger> long" / "<trigger> xlong" (trigger = multitest, mt, or alias)
+            variant = args.split()[0].lower() if args else ""
+            if variant == 'long':
+                listening_duration = 10.0
+                self.logger.info(f"Multitest command (long) executed by {user_id} - starting 10 second listening window")
+            elif variant == 'xlong':
+                listening_duration = 14.0
+                self.logger.info(f"Multitest command (xlong) executed by {user_id} - starting 14 second listening window")
             else:
                 self.logger.info(f"Multitest command executed by {user_id} - starting 6 second listening window")
 
@@ -1119,22 +1100,20 @@ class MultitestCommand(BaseCommand):
                 paths_text = "\n".join(sorted_paths)
             path_count = len(sorted_paths)
 
-            # Use configured format if available, otherwise use default
+            # Configured template or the built-in default. The default is piped,
+            # and renders the same text str.format did.
             if self.response_format:
-                try:
-                    response = self.response_format.format(
-                        sender=message.sender_id or "Unknown",
-                        path_count=path_count,
-                        paths=paths_text,
-                        listening_duration=int(session.listening_duration)
-                    )
-                except (KeyError, ValueError) as e:
-                    # If formatting fails, fall back to default
-                    self.logger.debug(f"Error formatting multitest response: {e}, using default format")
-                    response = f"Paths({path_count}):\n{paths_text}"
+                template, engine = self.response_format, self.response_engine
             else:
-                # Default format
-                response = f"Paths({path_count}):\n{paths_text}"
+                template, engine = self.DEFAULT_FORMAT, "piped"
+            response = await self._render_reply(
+                message,
+                template,
+                paths_text=paths_text,
+                path_count=path_count,
+                listening_duration=int(session.listening_duration),
+                engine=engine,
+            )
         else:
             # Provide more helpful error message with diagnostic info
             matching_packets = 0
@@ -1153,10 +1132,6 @@ class MultitestCommand(BaseCommand):
             else:
                 response = (f"No matching packets found during {session.listening_duration}s window. "
                            f"Tracking hash: {tracking_hash}. ")
-
-        # Wait for bot TX rate limiter cooldown to expire before sending
-        # This ensures we respond even if another command put the bot on cooldown
-        await self.bot.bot_tx_rate_limiter.wait_for_tx()
 
         # Also wait for user rate limiter if needed
         if not self.bot.rate_limiter.can_send():

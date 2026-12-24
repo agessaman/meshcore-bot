@@ -9,6 +9,7 @@ from __future__ import annotations
 import contextlib
 import logging
 import sqlite3
+from datetime import datetime, timedelta, timezone
 
 import pytest
 
@@ -21,8 +22,21 @@ SELF_KEY = "ff" * 32
 KEY_A = "aa" * 32
 KEY_B = "bb" * 32
 
-RECENT = "2026-08-01T00:00:00+00:00"
-ANCIENT = "2020-01-01T00:00:00+00:00"
+
+def ago(days: float) -> str:
+    """A fixture timestamp `days` before now, in the format the bot stores.
+
+    These have to be relative: the days= filters compare last_seen against
+    wall-clock now, so an absolute "recent" literal silently ages out of the
+    window and turns the filter tests red on a date nobody picked.
+    """
+    stamp = datetime.now(timezone.utc) - timedelta(days=days)
+    return stamp.replace(microsecond=0).isoformat()
+
+
+RECENT = ago(1)          # inside every window these tests exercise
+EARLIER = ago(250)       # a lifetime first_seen, well outside a 30-day window
+ANCIENT = ago(365 * 6)   # outside any window the viewer offers
 
 
 class ViewerStub:
@@ -84,7 +98,7 @@ def seeded(viewer):
     with viewer._with_db_connection() as conn:
         insert_link(conn, SELF_KEY, KEY_A, observations=4, snr_sum=30.0,
                     snr_count=4, best_snr=9.5, last_snr=7.0,
-                    first_seen="2026-01-01T00:00:00+00:00", last_seen=RECENT)
+                    first_seen=EARLIER, last_seen=RECENT)
         insert_link(conn, SELF_KEY, KEY_B, observations=1, snr_sum=-3.0,
                     snr_count=1, best_snr=-3.0, last_snr=-3.0,
                     last_seen=ANCIENT)
@@ -118,7 +132,8 @@ def test_edges_carry_full_public_keys(seeded):
 
 
 def test_edges_report_measured_snr(seeded):
-    edge = find_edge(seeded._compute_neighbor_evidence_edges(), SELF_KEY, KEY_A)
+    # The stored snr is our reception of their response: the neighbor-to-us edge.
+    edge = find_edge(seeded._compute_neighbor_evidence_edges(), KEY_A, SELF_KEY)
     assert edge["snr"] == pytest.approx(30.0 / 4)
     assert edge["best_snr"] == 9.5
     assert edge["last_snr"] == 7.0
@@ -134,7 +149,7 @@ def test_edges_are_tagged_and_treated_as_first_hop(seeded):
 def test_edges_preserve_lifetime_counts_and_timestamps(seeded):
     edge = find_edge(seeded._compute_neighbor_evidence_edges(), SELF_KEY, KEY_A)
     assert edge["observation_count"] == 4
-    assert edge["first_seen"] == "2026-01-01T00:00:00+00:00"
+    assert edge["first_seen"] == EARLIER
     assert edge["last_seen"] == RECENT
 
 
@@ -192,7 +207,7 @@ def test_edge_keys_honour_the_days_window(seeded):
     """neighbor_links is never pruned, so stale evidence must not label edges."""
     keys = seeded._neighbor_evidence_edge_keys(days=30)
     assert (SELF_KEY[:6], KEY_A[:6]) in keys.prefixes
-    # KEY_B was last heard in 2020.
+    # KEY_B was last heard years ago.
     assert (SELF_KEY[:6], KEY_B[:6]) not in keys.prefixes
     assert (SELF_KEY, KEY_B) not in keys.public_keys
 
@@ -220,3 +235,57 @@ def test_pre_migration_database_degrades_quietly(tmp_path):
     edges, chars = stub._derive_neighbor_evidence_graph(days=7)
     assert edges == []
     assert chars == ViewerStub.NEIGHBOR_PREFIX_HEX_CHARS
+
+
+def test_each_direction_carries_its_own_measurement(viewer):
+    """An edge is measured where it is received: self->neighbor is their SNR_in."""
+    with viewer._with_db_connection() as conn:
+        insert_link(conn, SELF_KEY, KEY_A, observations=2, snr_sum=20.0,
+                    snr_count=2, best_snr=11.0, last_snr=9.0)
+        conn.execute(
+            "UPDATE neighbor_links SET snr_in_sum = -14.0, snr_in_count = 2, "
+            "best_snr_in = -6.0, last_snr_in = -8.0"
+        )
+        conn.commit()
+    edges = viewer._compute_neighbor_evidence_edges()
+
+    outbound = find_edge(edges, SELF_KEY, KEY_A)
+    assert outbound["snr"] == pytest.approx(-7.0)
+    assert outbound["best_snr"] == -6.0
+    assert outbound["last_snr"] == -8.0
+
+    inbound = find_edge(edges, KEY_A, SELF_KEY)
+    assert inbound["snr"] == pytest.approx(10.0)
+    assert inbound["best_snr"] == 11.0
+    assert inbound["last_snr"] == 9.0
+
+
+def test_unmeasured_direction_does_not_borrow_the_other(seeded):
+    """Links recorded before inbound SNR was kept have none for that direction."""
+    edges = seeded._compute_neighbor_evidence_edges()
+    outbound = find_edge(edges, SELF_KEY, KEY_A)
+    assert outbound["snr"] is None
+    assert outbound["best_snr"] is None
+    assert outbound["last_snr"] is None
+    assert find_edge(edges, KEY_A, SELF_KEY)["best_snr"] == 9.5
+
+
+def test_pre_migration_table_without_inbound_columns(tmp_path):
+    path = tmp_path / "old.db"
+    conn = sqlite3.connect(path)
+    conn.execute(
+        "CREATE TABLE neighbor_links (self_public_key TEXT, neighbor_public_key TEXT, "
+        "observation_count INTEGER, snr_sum REAL, snr_count INTEGER, best_snr REAL, "
+        "last_snr REAL, first_seen TEXT, last_seen TEXT)"
+    )
+    conn.execute(
+        "INSERT INTO neighbor_links VALUES (?, ?, 1, 4.0, 1, 4.0, 4.0, ?, ?)",
+        (SELF_KEY, KEY_A, RECENT, RECENT),
+    )
+    conn.commit()
+    conn.close()
+
+    edges = ViewerStub(path)._compute_neighbor_evidence_edges()
+    assert len(edges) == 2
+    assert find_edge(edges, KEY_A, SELF_KEY)["snr"] == pytest.approx(4.0)
+    assert find_edge(edges, SELF_KEY, KEY_A)["snr"] is None

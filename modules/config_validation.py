@@ -70,7 +70,10 @@ CANONICAL_NON_COMMAND_SECTIONS = frozenset({
     "RepeaterPrefixCollision_Service",
     "DiscordBridge",
     "TelegramBridge",
+    "MatrixBridge",
     "DARC_MoWaS_Service",
+    "Region_Warnings",
+    "Repeater_Watch",
 })
 
 # Sections required for the bot to start (accessed without has_section guards)

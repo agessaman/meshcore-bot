@@ -7,61 +7,211 @@ Provides weather information using zip codes and NOAA APIs
 import asyncio
 import re
 import threading
-import xml.dom.minidom
-from datetime import datetime, timedelta
-from typing import Callable, Optional, ParamSpec, TypeVar
+import xml.dom.minidom  # noqa: F401  re-exported
+from contextlib import nullcontext
+from datetime import datetime, timedelta, timezone  # noqa: F401  re-exported
+from typing import Any, Callable, Optional, ParamSpec, TypeVar
 
 import requests
-from requests.adapters import HTTPAdapter
-from urllib3.util.retry import Retry
 
-from ..models import MeshMessage
-from ..utils import (
-    format_temperature_high_low,
-    geocode_city_sync,
-    geocode_zipcode_sync,
-    get_nominatim_geocoder,
-    normalize_us_state,
-)
-from .base_command import BaseCommand
-
-# Import for delegation when using Open-Meteo provider
-try:
-    from .alternatives.wx_international import GlobalWxCommand
-    WX_INTERNATIONAL_AVAILABLE = True
-except ImportError:
-    WX_INTERNATIONAL_AVAILABLE = False
-    GlobalWxCommand = None
-
-# Import WXSIM parser for custom weather sources
-try:
-    from ..clients.wxsim_parser import WXSIMParser
-    WXSIM_PARSER_AVAILABLE = True
-except ImportError:
-    WXSIM_PARSER_AVAILABLE = False
-    WXSIMParser = None
-
-from ..clients.mqtt_weather import (
+from .. import alert_format
+from ..clients.mqtt_weather import (  # noqa: F401  re-exported
     get_mqtt_weather_topic,
     load_mqtt_weather_format_config,
     mqtt_weather_display_for_topic,
 )
-from .rain_command import nws_http_means_no_coverage
 
-# Multiday: plain digits (e.g. 7), 7day/7-day, or suffix form 7d/10d (min 2, max below).
-WX_MULTIDAY_MAX_DAYS = 16
+# First-party modules with only required dependencies; they always import.
+from ..clients.wxsim_parser import WXSIMParser
+from ..http_retry import make_retry_session
+from ..location import get_bot_lat_lon, get_companion_lat_lon
+from ..models import MeshMessage
+from ..nws_alerts import (  # noqa: F401  re-exported
+    WX_SPECIAL_RULES,
+    entry_nws_headline,
+    entry_summary,
+    entry_title,
+    parse_alert_fields,
+)
+from ..nws_coverage import NWSNoCoverageCache
+from ..template_reference import template_spec
+from ..utils import (
+    config_value,
+    format_temperature_high_low,  # noqa: F401  re-exported
+    geocode_city_sync,
+    geocode_zipcode_sync,
+    get_nominatim_geocoder,
+    normalize_us_state,
+    rate_limited_nominatim_reverse_sync,
+)
+from ..weather_common import WeatherCommandMixin, load_open_meteo_model, load_open_meteo_units
+from ..weather_providers import (
+    ALERT_PROVIDERS,
+    PROVIDERS,
+    make_alerts_provider,
+    make_provider,
+    resolve_alerts_provider_name,
+)
+from ..weather_providers.alerts_dwd import DwdAlertsProvider
+from ..weather_providers.alerts_meteoalarm import DEFAULT_BASE_URL as DEFAULT_METEOALARM_API_URL
+from ..weather_providers.alerts_meteoalarm import MeteoalarmAlertsProvider
+from ..weather_providers.alerts_nws import NwsAlertsProvider
+from ..weather_providers.base import (
+    AlertsProvider,
+    AlertSummary,
+    Coverage,
+    ForecastReply,
+    WeatherProvider,
+    WeatherUnits,
+)
+from ..weather_providers.noaa import (
+    ERROR_FETCHING_DATA as _ERROR_FETCHING_DATA,
+)
+from ..weather_providers.noaa import (
+    MIN_BODY_BUDGET as _MIN_BODY_BUDGET,
+)
+from ..weather_providers.noaa import (
+    NO_ALERTS as _NO_ALERTS,
+)
+from ..weather_providers.noaa import (
+    WX_MULTIDAY_MAX_DAYS,  # noqa: F401  re-exported
+    NoaaProvider,
+    resolve_units,
+)
+from .base_command import BaseCommand
+from .rain_command import nws_http_means_no_coverage  # noqa: F401  re-exported
+
+# The longest "Nd" request either command accepts, whatever the provider. Each
+# provider answers as many of those days as it has, so "wx Oslo 12d" on MET
+# Norway gets nine days rather than a lookup of a place called "Oslo 12d".
+MULTIDAY_REQUEST_MAX_DAYS = 16
+
+# Kept for code that checked them; these imports used to be optional.
+WX_INTERNATIONAL_AVAILABLE = True
+WXSIM_PARSER_AVAILABLE = True
+
+
+def __getattr__(name: str):
+    """``GlobalWxCommand``, imported on first use.
+
+    It subclasses this command, so importing it here at module level would be a
+    cycle. Code that reached it as ``modules.commands.wx_command.GlobalWxCommand``
+    still can.
+    """
+    if name == "GlobalWxCommand":
+        from .alternatives.wx_international import GlobalWxCommand
+
+        return GlobalWxCommand
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+
+# Placeholders of the [Weather] temperature_*_format templates (utils.format_temperature_high_low).
+_TEMP_FORMAT_PLACEHOLDERS = {
+    "high": "Day's high, rounded",
+    "low": "Day's low, rounded",
+    "units": "Unit symbol, e.g. °F",
+    "high_label": "H, or its translation in the reply language",
+    "low_label": "L, or its translation in the reply language",
+}
+_TEMP_FORMAT_NOTES = [
+    "A mistake makes the bot log a warning and use the default format instead.",
+    "Keep {high_label}/{low_label} to follow the reply language; the preview shows English.",
+]
+
+# Settings-schema labels for the registry keys, so a new provider needs one entry
+# in modules/weather_providers/ and one line here.
+_PROVIDER_LABELS = {
+    "noaa": "NOAA (US, includes alerts)",
+    "openmeteo": "Open-Meteo (global)",
+    "metno": "MET Norway (global)",
+    "eccc": "Environment Canada",
+}
+_ALERT_PROVIDER_LABELS = {
+    "nws": "NWS (US)",
+    "meteoalarm": "Meteoalarm (Europe)",
+    "eccc": "Environment Canada",
+    "dwd": "Germany (DWD)",
+}
 
 _P = ParamSpec("_P")
 _T = TypeVar("_T")
 
 
-class WxCommand(BaseCommand):
+def command_override_fields(command: str, default_provider: Optional[str] = None) -> list[dict[str, Any]]:
+    """Settings fields for one weather command's own overrides of [Weather].
+
+    "" (each field's default) means no override; the save endpoint removes the
+    key rather than writing it blank.
+    """
+    if default_provider:
+        provider_default = f"Default for {command}: {_PROVIDER_LABELS.get(default_provider, default_provider)}"
+    else:
+        provider_default = "Same as [Weather]"
+    return [
+        {
+            "key": "weather_provider",
+            "label": f"{command}-only weather provider",
+            "type": "enum",
+            "options": [
+                {"value": "", "label": provider_default},
+                *({"value": name, "label": _PROVIDER_LABELS.get(name, name)} for name in PROVIDERS),
+            ],
+            "default": "",
+            "help": f"Overrides the forecast provider for {command} only.",
+        },
+        {
+            "key": "temperature_unit",
+            "label": f"{command}-only temperature unit",
+            "type": "enum",
+            "options": [
+                {"value": "", "label": "Same as [Weather]"},
+                {"value": "fahrenheit", "label": "Fahrenheit (°F)"},
+                {"value": "celsius", "label": "Celsius (°C)"},
+            ],
+            "default": "",
+            "help": f"Overrides the shared temperature unit for {command} only.",
+        },
+        {
+            "key": "wind_speed_unit",
+            "label": f"{command}-only wind speed unit",
+            "type": "enum",
+            "options": [
+                {"value": "", "label": "Same as [Weather]"},
+                {"value": "mph", "label": "Miles per hour (mph)"},
+                {"value": "kmh", "label": "Kilometers per hour (km/h)"},
+                {"value": "ms", "label": "Meters per second (m/s)"},
+                {"value": "kn", "label": "Knots (kn)"},
+            ],
+            "default": "",
+            "help": f"Overrides the shared wind speed unit for {command} only.",
+        },
+        {
+            "key": "precipitation_unit",
+            "label": f"{command}-only precipitation unit",
+            "type": "enum",
+            "options": [
+                {"value": "", "label": "Same as [Weather]"},
+                {"value": "inch", "label": "Inches"},
+                {"value": "mm", "label": "Millimeters"},
+            ],
+            "default": "",
+            "help": f"Overrides the shared precipitation unit for {command} only.",
+        },
+    ]
+
+
+class WxCommand(WeatherCommandMixin, BaseCommand):
     """Handles weather commands with zipcode support"""
 
+    # The global location style's two special forms; the US style matches them inline.
+    _COORDINATES_RE = re.compile(r'^\s*-?\d+\.?\d*\s*,\s*-?\d+\.?\d*\s*$')
+    _ZIP_RE = re.compile(r'^\d{5}$')
+
     # Plugin metadata
+    # Read-only informational output; safe for scheduled {cmd:...} rendering.
+    render_safe = True
     name = "wx"
+    translation_ns = "commands.wx"
     keywords = ['wx', 'weather', 'wxa', 'wxalert']
-    description = "Get weather information for a zip code (usage: wx 12345)"
     category = "weather"
     cooldown_seconds = 5  # 5 second cooldown per user to prevent API abuse
     # NOAA/geocoding need the network, but custom WXSIM/MQTT sources may be LAN-only; check connectivity inside execute paths.
@@ -78,137 +228,420 @@ class WxCommand(BaseCommand):
 
     # Web-viewer settings schema (see modules/settings_schema.py)
     settings_schema = [
-        {
-            "key": "temperature_unit",
-            "label": "Temperature unit",
-            "type": "enum",
-            "options": [
-                {"value": "fahrenheit", "label": "Fahrenheit (°F)"},
-                {"value": "celsius", "label": "Celsius (°C)"},
-            ],
-            "default": "fahrenheit",
-            "help": "Unit used when reporting temperatures.",
-        },
-        {
-            "key": "wind_speed_unit",
-            "label": "Wind speed unit",
-            "type": "enum",
-            "options": [
-                {"value": "mph", "label": "Miles per hour (mph)"},
-                {"value": "kmh", "label": "Kilometers per hour (km/h)"},
-            ],
-            "default": "mph",
-            "help": "Unit used when reporting wind speed.",
-        },
-        {"key": "weather_provider", "label": "Weather provider", "type": "enum", "section": "Weather",
+        {"key": "temperature_unit", "label": "Temperature unit", "type": "enum", "section": "Weather",
          "options": [
-             {"value": "noaa", "label": "NOAA (US, includes alerts)"},
-             {"value": "openmeteo", "label": "Open-Meteo (global)"},
+             {"value": "fahrenheit", "label": "Fahrenheit (°F)"},
+             {"value": "celsius", "label": "Celsius (°C)"},
          ],
-         "default": "noaa", "help": "API used for forecasts. Shared weather setting."},
+         "default": "fahrenheit",
+         "help": "For wx, gwx, rain and the weather service. Celsius also shows visibility in km. "
+                 "Shared weather setting."},
+        {"key": "wind_speed_unit", "label": "Wind speed unit", "type": "enum", "section": "Weather",
+         "options": [
+             {"value": "mph", "label": "Miles per hour (mph)"},
+             {"value": "kmh", "label": "Kilometers per hour (km/h)"},
+             {"value": "ms", "label": "Meters per second (m/s)"},
+             {"value": "kn", "label": "Knots (kn)"},
+         ],
+         "default": "mph", "help": "For wx, gwx and the weather service. Shared weather setting."},
+        {"key": "precipitation_unit", "label": "Precipitation unit", "type": "enum", "section": "Weather",
+         "options": [{"value": "inch", "label": "Inches"}, {"value": "mm", "label": "Millimeters"}],
+         "default": "inch", "help": "For wx, gwx and the weather service. Shared weather setting."},
+        # [Wx_Command] overrides of the shared settings.
+        *command_override_fields("wx"),
+        {"key": "weather_provider", "label": "Weather provider", "type": "enum", "section": "Weather",
+         "options": [{"value": name, "label": _PROVIDER_LABELS.get(name, name)} for name in PROVIDERS],
+         "default": "noaa",
+         "help": "Forecast source for wx, unless [Wx_Command] sets its own. gwx uses Open-Meteo unless "
+                 "[Gwx_Command] sets one. Shared weather setting."},
+        {"key": "alerts_provider", "label": "Weather alerts provider", "type": "enum", "section": "Weather",
+         "options": [
+             {"value": "auto", "label": "Automatic (NWS with NOAA, Environment Canada with ECCC, none otherwise)"},
+             {"value": "none", "label": "No weather alerts"},
+             *({"value": name, "label": _ALERT_PROVIDER_LABELS.get(name, name)} for name in ALERT_PROVIDERS),
+         ],
+         "default": "auto", "help": "API used for weather alerts, chosen separately from the forecast provider. "
+                                    "Shared weather setting."},
+        {"key": "meteoalarm_api_url", "label": "Meteoalarm API URL", "type": "str", "section": "Weather",
+         "default": DEFAULT_METEOALARM_API_URL,
+         "help": "Only with alerts_provider = meteoalarm. Leave the MeteoGate default unless you hold a "
+                 "Meteoalarm Direct re-user token. Shared weather setting."},
+        {"key": "meteoalarm_token", "label": "Meteoalarm API token", "type": "password", "section": "Weather",
+         "default": "",
+         "help": "Only with alerts_provider = meteoalarm. Create one in the MeteoGate developer portal. "
+                 "Shared weather setting."},
+        {"key": "metno_user_agent", "label": "MET Norway User-Agent", "type": "str", "section": "Weather",
+         "default": "",
+         "help": "Only with weather_provider = metno. Overrides the identifying User-Agent the API's terms "
+                 "ask for; leave empty to send the bot's own name and version. Shared weather setting."},
+        {"key": "openmeteo_fallback", "label": "Open-Meteo outside NWS coverage", "type": "bool", "section": "Weather",
+         "default": False,
+         "help": "Only with the noaa or eccc provider: answer wx from Open-Meteo for places the provider "
+                 "does not cover (outside the US, or past 150 km from a Canadian city page) instead of "
+                 "replying with an error. Shared weather setting."},
+        {"key": "failover_provider", "label": "Failover weather provider", "type": "enum", "section": "Weather",
+         "options": [
+             {"value": "none", "label": "No failover"},
+             *({"value": name, "label": _PROVIDER_LABELS.get(name, name)} for name in PROVIDERS),
+         ],
+         "default": "none",
+         "help": "Answers wx and gwx when the weather provider fails (a timeout or server error), in the "
+                 "provider's units and location label. Not used for places outside the provider's "
+                 "coverage; that is openmeteo_fallback. Shared weather setting."},
         {"key": "default_city", "label": "Default city", "type": "str", "section": "Weather",
          "default": "", "help": "City used for a bare 'wx' when no location is given. Shared weather setting."},
         {"key": "default_state", "label": "Default state", "type": "str", "section": "Weather",
          "default": "", "help": "2-letter state for city disambiguation (e.g. WA). Shared weather setting."},
         {"key": "default_country", "label": "Default country", "type": "str", "section": "Weather",
          "default": "US", "help": "2-letter country code (e.g. US). Shared weather setting."},
+        {"key": "always_show_location", "label": "Always name the location", "type": "bool", "section": "Weather",
+         "default": False,
+         "help": "Name the place in every wx/gwx reply a place is found for, not only when it is outside the "
+                 "default state or country. Costs message length, and a reverse lookup for ZIP codes. "
+                 "Shared weather setting."},
+        {"key": "temperature_high_low_format", "label": "High/low format", "type": "str", "section": "Weather",
+         "default": "{high_label}:{high}{units} {low_label}:{low}{units}",
+         "help": "How a day's high and low are shown in wx, gwx and the weather service. Shared weather setting.",
+         "template": template_spec("format", _TEMP_FORMAT_PLACEHOLDERS, notes=_TEMP_FORMAT_NOTES,
+                                   escapes=False, preview="temp_pair",
+                                   blank_default="{high_label}:{high}{units} {low_label}:{low}{units}")},
+        {"key": "temperature_high_only_format", "label": "High-only format", "type": "str", "section": "Weather",
+         "default": "{high_label}:{high}{units}",
+         "help": "Used when a day has only a high. Shared weather setting.",
+         "template": template_spec("format", _TEMP_FORMAT_PLACEHOLDERS, notes=_TEMP_FORMAT_NOTES,
+                                   escapes=False, preview="temp_high",
+                                   blank_default="{high_label}:{high}{units}")},
+        {"key": "temperature_low_only_format", "label": "Low-only format", "type": "str", "section": "Weather",
+         "default": "{low_label}:{low}{units}",
+         "help": "Used when a day has only a low, such as tonight's forecast. Shared weather setting.",
+         "template": template_spec("format", _TEMP_FORMAT_PLACEHOLDERS, notes=_TEMP_FORMAT_NOTES,
+                                   escapes=False, preview="temp_low",
+                                   blank_default="{low_label}:{low}{units}")},
+        {"key": "use_bot_location_when_no_location", "label": "Bot location as last resort", "type": "bool",
+         "section": "Weather", "default": False,
+         "help": "A bare wx/gwx with no custom source, companion location or default city uses [Bot] bot_latitude/bot_longitude instead of showing usage. Shared weather setting."},
     ]
 
     # Error constants
     NO_DATA_NOGPS = "No GPS data available"
-    ERROR_FETCHING_DATA = "Error fetching weather data"
-    NO_ALERTS = "No weather alerts"
+    ERROR_FETCHING_DATA = _ERROR_FETCHING_DATA
+    NO_ALERTS = _NO_ALERTS
+
+    # Floor for the forecast body once a location prefix has been reserved out of
+    # the frame budget, so a long "City, State: " can never squeeze the forecast
+    # down to nothing (or negative, which the -10/-20 arithmetic in the period
+    # formatters would turn into dropped fields).
+    MIN_BODY_BUDGET = _MIN_BODY_BUDGET
+
+    # The provider this command answers from when neither its own section nor
+    # [Weather] names one; None: [Weather] weather_provider, then noaa.
+    default_weather_provider: Optional[str] = None
+
+    # The provider that answers when the configured one fails ([Weather]
+    # failover_provider), or None. Set per instance in __init__.
+    failover_provider: Optional[WeatherProvider] = None
+
+    # The one-line description, in the terms of the provider that answers. Both
+    # are class attributes because the settings UI reads them off the class;
+    # __init__ picks the one the provider's location style calls for.
+    description = "Get weather information for a zip code (usage: wx 12345)"
+    global_description = "Get weather information for any location (usage: wx Tokyo)"
 
     def __init__(self, bot):
         super().__init__(bot)
-        self.wx_enabled = self.get_config_value('Wx_Command', 'enabled', fallback=True, value_type='bool')
+        self.wx_enabled = self.get_config_value(
+            self._derive_config_section_name(), 'enabled', fallback=True, value_type='bool'
+        )
 
-        # Initialize WXSIM parser if available
-        if WXSIM_PARSER_AVAILABLE:
-            self.wxsim_parser = WXSIMParser()
-        else:
-            self.wxsim_parser = None
+        self.wxsim_parser = WXSIMParser()
 
-        # Check weather provider setting - delegate to international command if using Open-Meteo
-        weather_provider = bot.config.get('Weather', 'weather_provider', fallback='noaa').lower()
-        if weather_provider == 'openmeteo' and WX_INTERNATIONAL_AVAILABLE:
-            # Delegate to international weather command
-            self.delegate_command = GlobalWxCommand(bot)
-            # Use wx triggers plus any [Wx_Command] aliases loaded by BaseCommand.
-            self.delegate_command.keywords = list(self.keywords)
-            self.delegate_command.description = "Get weather information for any location (usage: wx Tokyo)"
-            self.logger.info("Weather provider set to 'openmeteo', delegating wx command to wx_international")
-        else:
-            self.delegate_command = None
+        # The forecast provider: this command's own section, then its class
+        # default, then [Weather], then noaa.
+        provider_name = self._forecast_provider_name()
+        self.provider_name = provider_name
+        failover_name = self._failover_provider_name(provider_name)
 
-        # Only initialize NOAA-specific attributes if not delegating
-        if self.delegate_command is None:
-            self.url_timeout = 8  # seconds (reduced from 10 for faster failure detection)
-            self.forecast_duration = 3  # days
-            self.num_wx_alerts = 2  # number of alerts to show
-            self.use_metric = False  # Use imperial units by default
-            self.zulu_time = False  # Use local time by default
+        # A provider that can report no coverage (NOAA outside the US, Environment
+        # Canada past 150 km from a city page) can be answered from Open-Meteo.
+        fallback_enabled = provider_name in ('noaa', 'eccc') and bot.config.getboolean(
+            'Weather', 'openmeteo_fallback', fallback=False
+        )
 
-            # Get default location/state/country from config for fallback/disambiguation
-            self.default_city = self.bot.config.get('Weather', 'default_city', fallback='').strip()
-            self.default_state = self.bot.config.get('Weather', 'default_state', fallback='')
-            self.default_country = self.bot.config.get('Weather', 'default_country', fallback='US')
+        # An Open-Meteo provider loads [Weather] weather_model, and its warning
+        # comes before the unit warnings, as it did when wx built a gwx command.
+        openmeteo_model = None
+        if provider_name == 'openmeteo' or fallback_enabled or failover_name == 'openmeteo':
+            openmeteo_model = load_open_meteo_model(bot.config, self.logger)
 
-            # Initialize geocoder (will use rate-limited helpers for actual calls)
-            # Keep geolocator for backwards compatibility, but prefer rate-limited helpers
-            self.geolocator = get_nominatim_geocoder()
+        # Units follow one rule for every command and provider: the command's own
+        # section ([Wx_Command], [Gwx_Command]) when it sets a unit, else [Weather].
+        # An Open-Meteo provider still validates [Weather] itself, so an invalid
+        # shared unit warns as it always has; the resolved units are the same.
+        openmeteo_units = None
+        if provider_name == 'openmeteo' or fallback_enabled:
+            openmeteo_units = WeatherUnits(*load_open_meteo_units(bot.config, self.logger))
+        units = resolve_units(self._unit_setting)
 
-            # Get database manager for geocoding cache
-            self.db_manager = bot.db_manager
+        self.url_timeout = 8  # seconds (reduced from 10 for faster failure detection)
+        self.forecast_duration = 3  # days
+        self.num_wx_alerts = 2  # number of alerts to show
+        self.use_metric = False  # Use imperial units by default
+        self.zulu_time = False  # Use local time by default
 
-            # Create a retry-enabled session for NOAA API calls
-            # This makes the API more resilient to timeouts and transient errors
-            self.noaa_session = self._create_retry_session()
+        # Get default location/state/country from config for fallback/disambiguation
+        self.default_city = self.bot.config.get('Weather', 'default_city', fallback='').strip()
+        self.default_state = self.bot.config.get('Weather', 'default_state', fallback='')
+        self.default_country = self.bot.config.get('Weather', 'default_country', fallback='US')
+        self.always_show_location = self.bot.config.getboolean('Weather', 'always_show_location', fallback=False)
 
-            # requests.Session and WXSIM parser instances are shared by this command.
-            # Keep provider calls serialized as they were before moving them to worker
-            # threads. The lock is acquired inside the worker, never on the event loop.
-            self._sync_provider_lock = threading.Lock()
+        # Initialize geocoder (will use rate-limited helpers for actual calls)
+        # Keep geolocator for backwards compatibility, but prefer rate-limited helpers
+        self.geolocator = get_nominatim_geocoder()
 
-            # Lazy: None = unknown, False = NOAA alerts unavailable (non-US / no coverage)
-            self._nws_alerts_available = None
+        # Get database manager for geocoding cache
+        self.db_manager = bot.db_manager
 
-    def _format_high_low(self, high: Optional[float], low: Optional[float], temp_symbol: str) -> str:
-        """Format high/low using [Weather] temperature_*_format templates."""
-        return format_temperature_high_low(self.bot.config, high, low, temp_symbol, self.logger)
+        # requests.Session and WXSIM parser instances are shared by this command.
+        # Keep provider calls serialized as they were before moving them to worker
+        # threads. The lock is acquired inside the worker, never on the event loop.
+        # It is re-entrant so an NWS fetch can take it while a worker already
+        # holds it for the forecast that asked for the alerts.
+        self._sync_provider_lock = threading.RLock()
+
+        # The fetch and formatting live in the providers; this command keeps the
+        # request (parsing, geocoding, labels) and the sending. A NOAA command's
+        # forecast and alerts providers share one retry session, one worker lock
+        # and one coverage cache.
+        self._coverage_cache = NWSNoCoverageCache()
+        self._shared_session: Optional[requests.Session] = None
+        shared = {}
+        if provider_name == 'noaa':
+            self._shared_session = self._create_retry_session()
+            shared = {
+                'session': self._shared_session,
+                'lock': self._sync_provider_lock,
+                'coverage': self._coverage_cache,
+                'fallback_enabled': fallback_enabled,
+            }
+        provider_kwargs = dict(shared)
+        if provider_name == 'noaa' and failover_name is not None:
+            # NOAA tells a point outside NWS coverage from an outage only while it
+            # records coverage, and the failover must answer only an outage.
+            provider_kwargs['fallback_enabled'] = True
+        if provider_name == 'openmeteo':
+            # The model was loaded above, before the unit warnings; handing it to
+            # the provider keeps an invalid value from being reported twice.
+            provider_kwargs['weather_model'] = openmeteo_model
+        self.provider = make_provider(provider_name, host=self, units=units, **provider_kwargs)
+
+        alerts_name = resolve_alerts_provider_name(
+            bot.config.get('Weather', 'alerts_provider', fallback='auto'), provider_name, self.logger
+        )
+        self.alerts_provider = self._build_alerts_provider(alerts_name, shared)
+
+        # The NOAA and NWS methods this command still exposes answer from these
+        # when the configured providers are something else.
+        self._noaa_compat: Optional[NoaaProvider] = None
+        self._nws_compat: Optional[NwsAlertsProvider] = None
+
+        # The Open-Meteo answer for a point outside NWS coverage, in wx's units.
+        self.fallback_provider = None
+        if fallback_enabled:
+            self.fallback_provider = make_provider(
+                'openmeteo', host=self, units=openmeteo_units, weather_model=openmeteo_model
+            )
+            if provider_name == 'noaa':
+                self.logger.info(
+                    "openmeteo_fallback enabled: wx answers places outside NWS coverage from Open-Meteo"
+                )
+            else:
+                self.logger.info(
+                    "openmeteo_fallback enabled: wx answers places outside Environment Canada "
+                    "coverage from Open-Meteo"
+                )
+
+        # The answer when the provider itself fails (a timeout, a server error),
+        # in the provider's units. Built after the fallback so its log line follows.
+        if failover_name is not None:
+            self.failover_provider = self._build_failover_provider(failover_name, units, openmeteo_model)
+            self.logger.info(
+                f"failover_provider = {failover_name}: {self.name} answers from "
+                f"{failover_name} when {provider_name} fails"
+            )
+
+        # A command that answers from Open-Meteo because of config says so; one
+        # whose class default is Open-Meteo has nothing to report.
+        if provider_name == 'openmeteo' and self.default_weather_provider != 'openmeteo':
+            self.logger.info("Weather provider set to 'openmeteo': wx answers from Open-Meteo")
+
+        # The message catalog follows the provider that answers, so wx on
+        # Open-Meteo speaks commands.gwx as gwx always has.
+        self.translation_ns = self.provider.translation_ns
+
+        # A command whose provider is global answers like gwx, so it says so.
+        if self.provider.location_style == "global":
+            self.description = self.global_description
+
+    def _forecast_provider_name(self) -> str:
+        """The forecast provider this command answers from.
+
+        ``[<own section>] weather_provider``, then the class's
+        ``default_weather_provider``, then ``[Weather] weather_provider``, then
+        ``noaa``. An unknown value warns once and falls through to the next
+        source.
+        """
+        own_section = self._derive_config_section_name()
+        # Each source is read only when the ones before it give nothing usable, so
+        # a broken lower-priority value can't stop a command that doesn't need it.
+        sources: list[tuple[str, Callable[[], str]]] = [
+            (f"[{own_section}] weather_provider", lambda: self._section_provider_setting(own_section)),
+            (f"{type(self).__name__}.default_weather_provider", lambda: self.default_weather_provider or ''),
+            ("[Weather] weather_provider",
+             lambda: self.bot.config.get('Weather', 'weather_provider', fallback='').strip().lower()),
+        ]
+        unknown: list[tuple[str, str]] = []
+        for where, read in sources:
+            value = read()
+            if not value:
+                continue
+            if value in PROVIDERS:
+                for bad_where, bad_value in unknown:
+                    self.logger.warning(
+                        f"Unknown {bad_where} '{bad_value}'; using '{value}'. "
+                        f"Valid values: {', '.join(sorted(PROVIDERS))}"
+                    )
+                return value
+            unknown.append((where, value))
+        for bad_where, bad_value in unknown:
+            self.logger.warning(
+                f"Unknown {bad_where} '{bad_value}'; using 'noaa'. "
+                f"Valid values: {', '.join(sorted(PROVIDERS))}"
+            )
+        return 'noaa'
+
+    def _section_provider_setting(self, section: str) -> str:
+        """``[<section>] weather_provider``, or '' when the section does not set it.
+
+        Read directly rather than through get_config_value, whose [Weather]
+        fallback would make the shared setting look like this command's own.
+        """
+        if not self._section_sets(section, 'weather_provider'):
+            return ''
+        return self.bot.config.get(section, 'weather_provider').strip().lower()
+
+    def _section_sets(self, section: str, key: str) -> bool:
+        """True when ``[<section>]`` itself sets ``key``.
+
+        A value inherited from ``[DEFAULT]`` is not the section's own, so it
+        doesn't count as a per-command override.
+        """
+        config = self.bot.config
+        if not config.has_section(section) or not config.has_option(section, key):
+            return False
+        if key not in config.defaults():
+            return True
+        # ConfigParser keeps a section's own values apart from [DEFAULT]'s.
+        own = getattr(config, '_sections', {}).get(section, {})
+        return config.optionxform(key) in own
+
+    @property
+    def _noaa(self) -> NoaaProvider:
+        """The NOAA provider the NOAA-named methods answer from, whatever is configured."""
+        provider = self.provider
+        if isinstance(provider, NoaaProvider):
+            return provider
+        if self._noaa_compat is None:
+            self._noaa_compat = NoaaProvider(
+                host=self,
+                units=provider.units,
+                session=self._compat_session(),
+                lock=self._sync_provider_lock,
+                coverage=self._coverage_cache,
+                fallback_enabled=False,
+            )
+        return self._noaa_compat
+
+    @property
+    def _nws(self) -> NwsAlertsProvider:
+        """The NWS provider the alert methods answer from, whatever is configured."""
+        provider = self.alerts_provider
+        if isinstance(provider, NwsAlertsProvider):
+            return provider
+        if self._nws_compat is None:
+            self._nws_compat = NwsAlertsProvider(
+                host=self,
+                session=self._compat_session(),
+                lock=self._sync_provider_lock,
+                coverage=self._coverage_cache,
+                fallback_enabled=False,
+            )
+        return self._nws_compat
+
+    def _compat_session(self) -> requests.Session:
+        """The retry session a compatibility provider shares with the configured ones."""
+        if self._shared_session is None:
+            self._shared_session = self._create_retry_session()
+        return self._shared_session
+
+    @property
+    def _nws_no_coverage(self) -> NWSNoCoverageCache:
+        """The coverage cache the NOAA and NWS providers share."""
+        return self._nws.coverage
+
+    @property
+    def noaa_session(self) -> requests.Session:
+        """The retry session the NOAA providers share."""
+        return self._noaa.session
+
+    @noaa_session.setter
+    def noaa_session(self, session: requests.Session) -> None:
+        self._shared_session = session
+        # Only the providers that share the NOAA session: an alerts provider
+        # with its own transport keeps it.
+        for provider in (self.provider, self.alerts_provider, self.failover_provider,
+                         self._noaa_compat, self._nws_compat):
+            if isinstance(provider, (NoaaProvider, NwsAlertsProvider)):
+                provider.session = session
+
+    def _unit_setting(self, key: str, fallback: str) -> str:
+        """A unit setting: the command's own section when it overrides, else [Weather].
+
+        Read directly rather than through get_config_value, whose [Weather] fallback
+        logs a notice to move the setting into the command's section; for units,
+        [Weather] is where they belong.
+        """
+        config = self.bot.config
+        own_section = self._derive_config_section_name()
+        if self._section_sets(own_section, key):
+            return str(config.get(own_section, key)).strip().lower()
+        if config.has_option('Weather', key):
+            return str(config.get('Weather', key)).strip().lower()
+        return fallback
+
+    def _noaa_units(self) -> tuple[str, str]:
+        """Configured (temperature_unit, wind_speed_unit) for NOAA replies."""
+        return self._noaa._noaa_units()
+
+    @property
+    def _noaa_metric_distance(self) -> bool:
+        """Kilometers instead of miles, following the temperature unit as gwx does."""
+        return self._noaa._noaa_metric_distance
+
+    def _noaa_units_url(self, url: str) -> str:
+        """A NOAA forecast URL asking for SI units (°C, km/h, also in the forecast text) when Celsius is configured."""
+        return self._noaa._noaa_units_url(url)
+
+    def _noaa_wind_convert(self, number: str, wind_speed_text: str) -> str:
+        """A NOAA wind number in the configured wind_speed_unit (NOAA sends mph, or km/h in SI mode)."""
+        return self._noaa._noaa_wind_convert(number, wind_speed_text)
 
     @staticmethod
     def _noaa_period_temp_symbol(period: dict) -> str:
-        u = (period.get("temperatureUnit") or "F").upper()
-        return "°F" if u == "F" else "°C"
+        return NoaaProvider._noaa_period_temp_symbol(period)
 
     def _create_retry_session(self) -> requests.Session:
         """Create a requests session with retry logic for NOAA API calls"""
-        session = requests.Session()
-
-        # Configure retry strategy
-        # Retry on: connection errors, timeout errors, and 5xx server errors
-        # Reduced to 2 retries (total 3 attempts) for faster failure recovery
-        retry_strategy = Retry(
-            total=2,  # Total number of retries (3 total attempts: 1 initial + 2 retries)
-            backoff_factor=0.3,  # Wait 0.3s, 0.6s between retries (faster backoff)
-            status_forcelist=[500, 502, 503, 504],  # Retry on these HTTP status codes
-            allowed_methods=["GET"],  # Only retry GET requests
-            raise_on_status=False  # Don't raise exception on status codes, let us handle it
-        )
-
-        # Mount the adapter with connection pooling for better performance
-        # pool_connections: number of connection pools to cache
-        # pool_maxsize: maximum number of connections to save in the pool
-        adapter = HTTPAdapter(
-            max_retries=retry_strategy,
-            pool_connections=10,  # Reuse connections for better performance
-            pool_maxsize=20
-        )
-        session.mount("https://", adapter)
-        session.mount("http://", adapter)
-
-        return session
+        return make_retry_session()
 
     def _run_sync_provider(
         self,
@@ -229,102 +662,136 @@ class WxCommand(BaseCommand):
         """Move blocking provider work off-loop without concurrent Session use."""
         return await asyncio.to_thread(self._run_sync_provider, operation, *args, **kwargs)
 
-    def get_help_text(self) -> str:
-        """Get help text, delegating to international command if using Open-Meteo"""
-        if self.delegate_command:
-            return self.delegate_command.get_help_text()
-        return self.translate('commands.wx.description')
+    def _failover_provider_name(self, provider_name: str) -> Optional[str]:
+        """The ``[Weather] failover_provider`` key for this command, or None.
+
+        ``none`` (the default) and an empty value turn failover off. An unknown
+        value warns and turns it off. A failover that is the command's own
+        provider is off too; that warns only when the value is not the command's
+        own default, since a shared ``failover_provider = openmeteo`` is a normal
+        setting for a NOAA wx and gwx answers from Open-Meteo anyway.
+        """
+        value = self.bot.config.get('Weather', 'failover_provider', fallback='none').strip().lower()
+        if value in ('', 'none'):
+            return None
+        if value not in PROVIDERS:
+            self.logger.warning(
+                f"Unknown [Weather] failover_provider '{value}'; failover is off. "
+                f"Valid values: none, {', '.join(sorted(PROVIDERS))}"
+            )
+            return None
+        if value == provider_name:
+            if value != self.default_weather_provider:
+                self.logger.warning(
+                    f"[Weather] failover_provider '{value}' is the weather provider itself; failover is off"
+                )
+            return None
+        return value
+
+    def _build_failover_provider(self, name: str, units: WeatherUnits,
+                                 openmeteo_model: Any) -> WeatherProvider:
+        """The failover forecast provider, sharing the command's NOAA state when it is NOAA.
+
+        A NOAA failover never records points as outside coverage: only the
+        configured provider decides where the coverage fallback applies.
+        """
+        kwargs: dict[str, Any] = {}
+        if name == 'noaa':
+            kwargs = {
+                'session': self._compat_session(),
+                'lock': self._sync_provider_lock,
+                'coverage': self._coverage_cache,
+                'fallback_enabled': False,
+            }
+        elif name == 'openmeteo':
+            kwargs = {'weather_model': openmeteo_model}
+        return make_provider(name, host=self, units=units, **kwargs)
+
+    def _build_alerts_provider(self, alerts_name: Optional[str], shared: dict) -> Optional[AlertsProvider]:
+        """The configured alerts provider, or None.
+
+        Meteoalarm needs its own token and takes no NOAA state, so it is built
+        apart from the providers that share the command's session and lock.
+        """
+        if not alerts_name:
+            return None
+        if alerts_name == "meteoalarm":
+            # raw=True: a '%' in the token must not be read as interpolation.
+            token = self.bot.config.get(
+                'Weather', 'meteoalarm_token', fallback='', raw=True
+            ).strip()
+            if not token:
+                self.logger.warning(
+                    "alerts_provider = meteoalarm needs [Weather] meteoalarm_token; alerts are off"
+                )
+                return None
+            return make_alerts_provider(
+                alerts_name,
+                host=self,
+                token=token,
+                base_url=self.bot.config.get(
+                    'Weather', 'meteoalarm_api_url',
+                    fallback=DEFAULT_METEOALARM_API_URL, raw=True,
+                ).strip().rstrip('/'),
+            )
+        if alerts_name != 'nws':
+            # Only NWS takes the command's NOAA state (session, worker lock,
+            # coverage cache). The other alert sources own their session.
+            return make_alerts_provider(alerts_name, host=self)
+        if self.provider_name != 'noaa':
+            # NWS alerts are not the only source when the forecast comes from
+            # elsewhere: a point outside NWS coverage reads as "not available",
+            # in the forecast provider's catalog, from the first request on.
+            shared = {
+                **shared,
+                'fallback_enabled': True,
+                'no_coverage_key': (
+                    f'{PROVIDERS[self.provider_name].translation_ns}.source_option_not_available'
+                ),
+            }
+        return make_alerts_provider(alerts_name, host=self, **shared)
+
+    def get_help_text(self, message: MeshMessage | None = None) -> str:
+        """The help text of the provider's catalog, with the alert credit when one is owed."""
+        if self.provider.location_style == "global":
+            text = self.translate(f'{self.provider.translation_ns}.help')
+        else:
+            text = self.translate(f'{self.provider.translation_ns}.description')
+        if isinstance(self.alerts_provider, MeteoalarmAlertsProvider):
+            text = f"{text} {self.translate('commands.wx.meteoalarm.attribution')}"
+        if isinstance(self.alerts_provider, DwdAlertsProvider):
+            text = f"{text} {self.translate('commands.wx.dwd.attribution')}"
+        return text
 
     def matches_keyword(self, message: MeshMessage) -> bool:
         """Check if message starts with a weather keyword"""
-        if self.delegate_command:
-            return self.delegate_command.matches_keyword(message)
-
-        content_lower = self.cleanup_message_for_matching(message)
-        return any(content_lower.startswith(keyword + ' ') or content_lower == keyword for keyword in self.keywords)
+        return self._cleaned_content_matches(
+            message,
+            lambda content_lower: any(
+                content_lower.startswith(keyword + ' ') or content_lower == keyword
+                for keyword in self.keywords
+            ),
+        )
 
     def can_execute(self, message: MeshMessage, skip_channel_check: bool = False) -> bool:
-        """Override to delegate or use base class cooldown"""
+        """Check the wx enable switch, then the base class's channels, cooldown and ACL."""
         # Check if wx command is enabled
         if not self.wx_enabled:
             return False
 
-        if self.delegate_command:
-            # Enforce [Wx_Command] channels first; delegate uses skip_channel_check
-            # so [Wx_Command] channels override is honored when using Open-Meteo
-            if not self.is_channel_allowed(message):
-                return False
-            return self.delegate_command.can_execute(message, skip_channel_check=True)
-
-        # Use base class for cooldown and other checks
-        return super().can_execute(message)
+        return super().can_execute(message, skip_channel_check)
 
     def get_remaining_cooldown(self, user_id: Optional[str] = None) -> int:
         """Get remaining cooldown time for a specific user"""
-        if self.delegate_command:
-            return self.delegate_command.get_remaining_cooldown(user_id)
-
-        # Use base class method
         return super().get_remaining_cooldown(user_id)
 
     def _get_companion_location(self, message: MeshMessage) -> Optional[tuple[float, float]]:
-        """Get companion/sender location from database.
-
-        Args:
-            message: The message object.
-
-        Returns:
-            Optional[Tuple[float, float]]: Tuple of (latitude, longitude) or None.
-        """
-        try:
-            sender_pubkey = message.sender_pubkey
-            if not sender_pubkey:
-                self.logger.debug("No sender_pubkey in message for companion location lookup")
-                return None
-
-            query = '''
-                SELECT latitude, longitude
-                FROM complete_contact_tracking
-                WHERE public_key = ?
-                AND latitude IS NOT NULL AND longitude IS NOT NULL
-                AND latitude != 0 AND longitude != 0
-                ORDER BY COALESCE(last_advert_timestamp, last_heard) DESC
-                LIMIT 1
-            '''
-
-            results = self.bot.db_manager.execute_query(query, (sender_pubkey,))
-
-            if results:
-                row = results[0]
-                lat = row['latitude']
-                lon = row['longitude']
-                self.logger.debug(f"Found companion location: {lat}, {lon} for pubkey {sender_pubkey[:16]}...")
-                return (lat, lon)
-            else:
-                self.logger.debug(f"No location found in database for pubkey {sender_pubkey[:16]}...")
-            return None
-        except Exception as e:
-            self.logger.warning(f"Error getting companion location: {e}")
-            return None
+        """Get companion/sender location from the contact-tracking database."""
+        return get_companion_lat_lon(self.bot, message, self.logger, error_level="warning", trace=True)
 
     def _get_bot_location(self) -> Optional[tuple[float, float]]:
-        """Get bot location from config.
-
-        Returns:
-            Optional[Tuple[float, float]]: Tuple of (latitude, longitude) or None.
-        """
-        try:
-            lat = self.bot.config.getfloat('Bot', 'bot_latitude', fallback=None)
-            lon = self.bot.config.getfloat('Bot', 'bot_longitude', fallback=None)
-
-            if lat is not None and lon is not None:
-                # Validate coordinates
-                if -90 <= lat <= 90 and -180 <= lon <= 180:
-                    return (lat, lon)
-            return None
-        except Exception as e:
-            self.logger.debug(f"Error getting bot location: {e}")
-            return None
+        """Get bot location from config ([Bot] bot_latitude, bot_longitude)."""
+        return get_bot_lat_lon(self.bot, self.logger)
 
     def _get_custom_wxsim_source(self, location: Optional[str] = None) -> Optional[str]:
         """Get custom WXSIM source URL from config.
@@ -338,9 +805,6 @@ class WxCommand(BaseCommand):
         Returns:
             Optional[str]: Source URL or None if not found
         """
-        if not self.wxsim_parser:
-            self.logger.debug("WXSIM parser not available")
-            return None
 
         section = 'Weather'
         if not self.bot.config.has_section(section):
@@ -353,60 +817,35 @@ class WxCommand(BaseCommand):
             location_lower = location.lower()
             self.logger.debug(f"Checking for WXSIM source for location: '{location}' (normalized: '{location_lower}')")
 
-            # Look for keys matching custom.wxsim.<location> pattern
+            # Look for keys matching custom.wxsim.<location> pattern. Names
+            # only: reading every value would interpolate the whole section,
+            # and a literal '%' in another value (the Meteoalarm token, say)
+            # would raise here. The matched value is interpolated on its own,
+            # so "%(base)s/plaintext.txt" still resolves.
             prefix = 'custom.wxsim.'
-            for key, value in self.bot.config.items(section):
-                if key.startswith(prefix):
-                    # Extract the location name from the key (e.g., "custom.wxsim.lethbridge" -> "lethbridge")
-                    key_location = key[len(prefix):].strip()
-                    if key_location.lower() == location_lower:
-                        self.logger.debug(f"Found WXSIM source: {key} = {value}")
-                        return value
+            for name in self.bot.config.options(section):
+                if not name.startswith(prefix):
+                    continue
+                # Extract the location name from the key (e.g., "custom.wxsim.lethbridge" -> "lethbridge")
+                key_location = name[len(prefix):].strip()
+                if key_location.lower() != location_lower:
+                    continue
+                value = config_value(self.bot.config, section, name, self.logger)
+                # The name only: a station URL can carry an access token.
+                self.logger.debug(f"Found WXSIM source: {name}")
+                return value
 
             self.logger.debug(f"No WXSIM source found for location '{location}'")
         else:
             # Check for default source: custom.wxsim.default
             default_key = 'custom.wxsim.default'
             if self.bot.config.has_option(section, default_key):
-                url = self.bot.config.get(section, default_key)
-                self.logger.debug(f"Found default WXSIM source: {url}")
+                url = config_value(self.bot.config, section, default_key, self.logger)
+                self.logger.debug(f"Found default WXSIM source: {default_key}")
                 return url
             self.logger.debug("No default WXSIM source configured")
 
         return None
-
-    def _get_custom_mqtt_weather_topic(self, location: Optional[str] = None) -> Optional[str]:
-        """MQTT topic for custom.mqtt_weather.<name> (see get_mqtt_weather_topic)."""
-        return get_mqtt_weather_topic(self.bot.config, location)
-
-    def _mqtt_weather_line(
-        self,
-        topic: str,
-        forecast_type: str,
-        location_name: Optional[str],
-    ) -> str:
-        """Format cached MQTT payload for wx output."""
-        if forecast_type != "default":
-            return self.translate("commands.wx.mqtt_forecast_not_supported")
-
-        fmt = load_mqtt_weather_format_config(self.bot.config)
-        cache = getattr(self.bot, "mqtt_weather_cache", None)
-        text, err = mqtt_weather_display_for_topic(topic, cache, fmt)
-        if text is not None:
-            if location_name:
-                return f"{location_name}: {text}"
-            return text
-        return self._mqtt_weather_error_key(err)
-
-    def _mqtt_weather_error_key(self, err: Optional[str]) -> str:
-        if err == "no_cache":
-            return self.translate("commands.wx.mqtt_weather_no_subscriber")
-        if err in ("no_data", "empty_payload", "empty_after_sanitize"):
-            return self.translate("commands.wx.mqtt_weather_no_data")
-        if err == "stale":
-            return self.translate("commands.wx.mqtt_weather_stale")
-        detail = (err or "unknown").replace("_", " ")
-        return self.translate("commands.wx.mqtt_weather_payload_error", detail=detail)
 
     def _get_wxsim_weather(self, source_url: str, forecast_type: str = "default",
                                 num_days: int = 7, message: MeshMessage = None,
@@ -423,13 +862,21 @@ class WxCommand(BaseCommand):
         Returns:
             str: Formatted weather string
         """
-        if not self.wxsim_parser:
-            return self.translate('commands.wx.error', error="WXSIM parser not available")
+
+        if forecast_type in ("hourly", "alerts"):
+            return self.translate(f'{self.translation_ns}.source_option_not_available')
+
+        # gwx gave a WXSIM source ten seconds and its own error keys; wx has
+        # always used a shorter timeout and the generic error text.
+        global_style = self.provider.location_style == "global"
+        timeout = 10 if global_style else self.url_timeout
 
         # Fetch WXSIM data
-        text = self.wxsim_parser.fetch_from_url(source_url, timeout=self.url_timeout)
+        text = self.wxsim_parser.fetch_from_url(source_url, timeout=timeout)
         if not text:
-            return self.translate('commands.wx.error', error="Failed to fetch WXSIM data")
+            if global_style:
+                return self.translate('commands.gwx.error_fetching')
+            return self.translate(f'{self.translation_ns}.error', error="Failed to fetch WXSIM data")
 
         # Parse the data
         forecast = self.wxsim_parser.parse(text)
@@ -441,20 +888,18 @@ class WxCommand(BaseCommand):
             # Still return the forecast, but log the warning
             # Optionally, we could return an error message here instead
 
-        # Get unit preferences from config. Canonical section is [Wx_Command];
-        # get_config_value falls back to legacy [Weather] for existing setups.
-        temp_unit = self.get_config_value(
-            'Wx_Command', 'temperature_unit', fallback='fahrenheit', value_type='str').lower()
-        wind_unit = self.get_config_value(
-            'Wx_Command', 'wind_speed_unit', fallback='mph', value_type='str').lower()
+        # The same unit rule as the forecast providers: the command's own
+        # section, then [Weather].
+        temp_unit = self._unit_setting('temperature_unit', 'fahrenheit')
+        wind_unit = self._unit_setting('wind_speed_unit', 'mph')
 
         # Format based on forecast type
         if forecast_type == "tomorrow":
             # Get tomorrow's forecast
             if len(forecast.periods) > 1:
                 tomorrow = forecast.periods[1]
-                high = self.wxsim_parser._convert_temp(tomorrow.high_temp, temp_unit) if tomorrow.high_temp else None
-                low = self.wxsim_parser._convert_temp(tomorrow.low_temp, temp_unit) if tomorrow.low_temp else None
+                high = self.wxsim_parser._convert_temp(tomorrow.high_temp, temp_unit) if tomorrow.high_temp is not None else None
+                low = self.wxsim_parser._convert_temp(tomorrow.low_temp, temp_unit) if tomorrow.low_temp is not None else None
                 temp_symbol = "°F" if temp_unit == 'fahrenheit' else "°C"
 
                 result = f"Tomorrow: {tomorrow.conditions}"
@@ -469,7 +914,9 @@ class WxCommand(BaseCommand):
                     return f"{location_name}: {result}"
                 return result
             else:
-                return self.translate('commands.wx.error', error="Tomorrow forecast not available")
+                if global_style:
+                    return self.translate('commands.gwx.tomorrow_not_available')
+                return self.translate(f'{self.translation_ns}.error', error="Tomorrow forecast not available")
 
         elif forecast_type == "multiday":
             # Format multiday forecast
@@ -485,8 +932,8 @@ class WxCommand(BaseCommand):
             # Add today's high/low if available (use first period as "today")
             if forecast.periods:
                 today = forecast.periods[0]
-                high = self.wxsim_parser._convert_temp(today.high_temp, temp_unit) if today.high_temp else None
-                low = self.wxsim_parser._convert_temp(today.low_temp, temp_unit) if today.low_temp else None
+                high = self.wxsim_parser._convert_temp(today.high_temp, temp_unit) if today.high_temp is not None else None
+                low = self.wxsim_parser._convert_temp(today.low_temp, temp_unit) if today.low_temp is not None else None
                 temp_symbol = "°F" if temp_unit == 'fahrenheit' else "°C"
 
                 hl_today = self._format_high_low(high, low, temp_symbol)
@@ -496,8 +943,8 @@ class WxCommand(BaseCommand):
                 # Add tomorrow if available (second period)
                 if len(forecast.periods) > 1:
                     tomorrow = forecast.periods[1]
-                    tomorrow_high = self.wxsim_parser._convert_temp(tomorrow.high_temp, temp_unit) if tomorrow.high_temp else None
-                    tomorrow_low = self.wxsim_parser._convert_temp(tomorrow.low_temp, temp_unit) if tomorrow.low_temp else None
+                    tomorrow_high = self.wxsim_parser._convert_temp(tomorrow.high_temp, temp_unit) if tomorrow.high_temp is not None else None
+                    tomorrow_low = self.wxsim_parser._convert_temp(tomorrow.low_temp, temp_unit) if tomorrow.low_temp is not None else None
 
                     hl_tom = self._format_high_low(tomorrow_high, tomorrow_low, temp_symbol)
                     if hl_tom:
@@ -507,6 +954,25 @@ class WxCommand(BaseCommand):
                 return f"{location_name}: {current}"
             return current
 
+    async def _fetch_wxsim(
+        self, source: str, forecast_type: str, num_days: int, message: MeshMessage, location: Optional[str]
+    ) -> str:
+        if location is None:
+            return await self._get_wxsim_weather_async(source, forecast_type, num_days, message)
+        return await self._get_wxsim_weather_async(
+            source, forecast_type, num_days, message, location_name=location
+        )
+
+    async def _fallback_place_name(self, lat: float, lon: float) -> Optional[str]:
+        """A name for the no-location log line; the global style logs coordinates.
+
+        gwx never spent a reverse lookup on the log line, and the reply's label
+        comes from the one lookup the forecast itself makes.
+        """
+        if self.provider.location_style == "global":
+            return None
+        return await self._coordinates_to_location_string_async(lat, lon)
+
     async def _get_wxsim_weather_async(
         self,
         source_url: str,
@@ -515,6 +981,11 @@ class WxCommand(BaseCommand):
         message: MeshMessage = None,
         location_name: Optional[str] = None,
     ) -> str:
+        """Format a WXSIM source off the event loop, naming the place when there is one."""
+        if location_name is None:
+            return await self._run_sync_provider_async(
+                self._get_wxsim_weather, source_url, forecast_type, num_days, message
+            )
         return await self._run_sync_provider_async(
             self._get_wxsim_weather,
             source_url,
@@ -571,10 +1042,6 @@ class WxCommand(BaseCommand):
 
     async def execute(self, message: MeshMessage) -> bool:
         """Execute the weather command"""
-        # Delegate to international command if using Open-Meteo provider
-        if self.delegate_command:
-            return await self.delegate_command.execute(message)
-
         content = message.content.strip()
 
         # Parse the command to extract location and forecast type
@@ -585,271 +1052,240 @@ class WxCommand(BaseCommand):
         # Track if we're using companion location (so we always show location in response)
         using_companion_location = False
 
+        # An option alone ("wx hourly") applies to the no-location fallbacks below.
+        parts, option_word, option_type, option_days = self._split_option_only(parts, MULTIDAY_REQUEST_MAX_DAYS)
+
         # If no location specified, check custom MQTT then WXSIM default sources
         if len(parts) < 2:
             mqtt_topic = self._get_custom_mqtt_weather_topic(None)
             if mqtt_topic:
-                try:
-                    self.record_execution(message.sender_id)
-                    weather_data = self._mqtt_weather_line(mqtt_topic, "default", None)
-                    await self.send_response(message, weather_data)
-                    return True
-                except Exception as e:
-                    self.logger.error(f"Error reading MQTT weather: {e}")
-                    await self.send_response(message, self.translate("commands.wx.error", error=str(e)))
-                    return True
+                return await self._reply_from_mqtt(message, mqtt_topic, option_type, None, split_multiday=False)
 
             wxsim_source = self._get_custom_wxsim_source(None)  # Check for default
             if wxsim_source:
-                # Use custom WXSIM default source
-                try:
-                    self.record_execution(message.sender_id)
-                    weather_data = await self._get_wxsim_weather_async(
-                        wxsim_source, "default", 7, message
-                    )
-                    await self.send_response(message, weather_data)
-                    return True
-                except Exception as e:
-                    self.logger.error(f"Error fetching WXSIM weather: {e}")
-                    await self.send_response(message, self.translate('commands.wx.error', error=str(e)))
-                    return True
+                return await self._reply_from_wxsim(message, wxsim_source, option_type, option_days)
 
-            # No custom source, try companion location
-            companion_location = self._get_companion_location(message)
-            if companion_location:
-                # Use coordinates directly to avoid re-geocoding issues
-                location_str = f"{companion_location[0]},{companion_location[1]}"
-                parts = [parts[0], location_str]
-                using_companion_location = True
-                # Get city name for display
-                display_name = await self._coordinates_to_location_string_async(
-                    companion_location[0], companion_location[1]
-                )
-                if display_name:
-                    self.logger.info(f"Using companion location: {display_name} ({companion_location[0]}, {companion_location[1]})")
-                else:
-                    self.logger.info(f"Using companion coordinates: {location_str}")
-            else:
-                # No companion location: use default city if configured, then bot location fallback
-                if self.default_city:
-                    location_parts = [self.default_city]
-                    if self.default_state:
-                        location_parts.append(self.default_state)
-                    if self.default_country:
-                        location_parts.append(self.default_country)
-                    location_str = ", ".join(location_parts)
-                    parts = [parts[0], location_str]
-                    self.logger.info(f"Using default city (no args): {location_str}")
-                else:
-                    # No default city: optionally use bot's configured coordinates
-                    use_bot = self.get_config_value(
-                        'Wx_Command',
-                        'use_bot_location_when_no_location',
-                        fallback=False,
-                        value_type='bool',
-                    )
-                    bot_loc = self._get_bot_location() if use_bot else None
-                    if bot_loc:
-                        location_str = f"{bot_loc[0]},{bot_loc[1]}"
-                        parts = [parts[0], location_str]
-                        display_name = await self._coordinates_to_location_string_async(
-                            bot_loc[0], bot_loc[1]
-                        )
-                        if display_name:
-                            self.logger.info(
-                                f"Using bot location (no args): {display_name} ({bot_loc[0]}, {bot_loc[1]})"
-                            )
-                        else:
-                            self.logger.info(f"Using bot coordinates (no args): {location_str}")
-                    else:
-                        if use_bot:
-                            self.logger.debug(
-                                "use_bot_location_when_no_location enabled but bot_latitude/bot_longitude "
-                                "not set; showing usage"
-                            )
-                        else:
-                            self.logger.debug("No companion/default city location found, showing usage")
-                        await self.send_response(message, self.translate('commands.wx.usage'))
-                        return True
+            # No custom source: the sender's position, default city, then the bot's position
+            location_str, using_companion_location = await self._no_location_fallback(message)
+            if location_str is None:
+                await self.send_response(message, self.translate(f'{self.provider.translation_ns}.usage'))
+                return True
+            parts = [parts[0], location_str]
 
-        # Check for "alerts" keyword first (special handling)
-        show_full_alerts = False
+        if option_word:
+            parts.append(option_word)
+
+        # "alerts" is an option, not part of the location, wherever it comes last.
         if len(parts) > 2 and parts[-1].lower() == "alerts":
-            show_full_alerts = True
-            location_parts = parts[1:-1]  # Remove "alerts" from location
+            location_parts, forecast_type, num_days = parts[1:-1], "alerts", 7
+        elif len(parts) == 2 and self._is_custom_source_name(parts[1]):
+            location_parts, forecast_type, num_days = parts[1:], "default", 7
         else:
-            location_parts = parts[1:]
-
-        # Check for forecast type options: "tomorrow", Nd (7d, 10d), or plain digit days 2–WX_MULTIDAY_MAX_DAYS
-        forecast_type = "default"
-        num_days = 7  # Default for multi-day forecast
-
-        # Check last part for forecast type (only if not "alerts")
-        if len(location_parts) > 0 and not show_full_alerts:
-            last_part = location_parts[-1].lower()
-            if last_part == "tomorrow":
-                forecast_type = "tomorrow"
-                location_parts = location_parts[:-1]
-            elif last_part == "hourly":
-                forecast_type = "hourly"
-                location_parts = location_parts[:-1]
-            elif last_part in ["7day", "7-day"]:
-                forecast_type = "multiday"
-                num_days = 7
-                location_parts = location_parts[:-1]
-            else:
-                nd_match = re.fullmatch(r"(\d+)d", last_part)
-                if nd_match:
-                    days = int(nd_match.group(1))
-                    if 2 <= days <= WX_MULTIDAY_MAX_DAYS:
-                        forecast_type = "multiday"
-                        num_days = days
-                        location_parts = location_parts[:-1]
-                elif last_part.isdigit():
-                    days = int(last_part)
-                    if 2 <= days <= WX_MULTIDAY_MAX_DAYS:
-                        forecast_type = "multiday"
-                        num_days = days
-                        location_parts = location_parts[:-1]
+            location_parts, forecast_type, num_days = self._parse_forecast_suffix(
+                parts[1:], MULTIDAY_REQUEST_MAX_DAYS, allow_hourly=True
+            )
 
         # Join remaining parts to handle "city, state" format
         location = ' '.join(location_parts).strip()
 
         if not location:
-            await self.send_response(message, self.translate('commands.wx.usage'))
+            await self.send_response(message, self.translate(f'{self.provider.translation_ns}.usage'))
             return True
 
-        # Custom MQTT before WXSIM; skip snapshot sources when user asked for NOAA alerts
-        if not show_full_alerts:
-            mqtt_topic = self._get_custom_mqtt_weather_topic(location)
-            if mqtt_topic:
-                self.logger.info(f"Using custom MQTT weather topic for location '{location}': {mqtt_topic}")
-                try:
-                    self.record_execution(message.sender_id)
-                    weather_data = self._mqtt_weather_line(
-                        mqtt_topic, forecast_type, location
-                    )
-                    if forecast_type == "multiday":
-                        await self._send_multiday_forecast(message, weather_data)
-                    else:
-                        await self.send_response(message, weather_data)
-                    return True
-                except Exception as e:
-                    self.logger.error(f"Error reading MQTT weather: {e}")
-                    await self.send_response(message, self.translate("commands.wx.error", error=str(e)))
-                    return True
+        # Custom MQTT before WXSIM
+        mqtt_topic = self._get_custom_mqtt_weather_topic(location)
+        if mqtt_topic:
+            self.logger.info(f"Using custom MQTT weather topic for location '{location}': {mqtt_topic}")
+            return await self._reply_from_mqtt(message, mqtt_topic, forecast_type, location)
 
         # Check for custom WXSIM source first (before checking location type)
         wxsim_source = self._get_custom_wxsim_source(location)
         if wxsim_source:
-            self.logger.info(f"Using custom WXSIM source for location '{location}': {wxsim_source}")
-            # Use custom WXSIM source
-            try:
-                self.record_execution(message.sender_id)
-                weather_data = await self._get_wxsim_weather_async(
-                    wxsim_source,
-                    forecast_type,
-                    num_days,
-                    message,
-                    location_name=location,
-                )
-                if forecast_type == "multiday":
-                    await self._send_multiday_forecast(message, weather_data)
-                else:
-                    await self.send_response(message, weather_data)
-                return True
-            except Exception as e:
-                self.logger.error(f"Error fetching WXSIM weather: {e}")
-                await self.send_response(message, self.translate('commands.wx.error', error=str(e)))
-                return True
-        else:
-            self.logger.debug(f"No custom WXSIM source found for location '{location}', using normal weather API")
+            if self.provider.location_style == "us":
+                # wx has always named the source it answers from; gwx has not.
+                # The name only: a station URL can carry an access token.
+                self.logger.info(f"Using custom WXSIM source for location '{location}'")
+            return await self._reply_from_wxsim(message, wxsim_source, forecast_type, num_days, location)
 
-        # Check if it's coordinates, zipcode, or city name
-        if re.match(r'^\s*-?\d+\.?\d*\s*,\s*-?\d+\.?\d*\s*$', location):
-            # It's coordinates (lat,lon format)
-            location_type = "coordinates"
-        elif re.match(r'^\s*\d{5}\s*$', location):
-            # It's a zipcode (allow surrounding whitespace; strip later in geocode)
-            location_type = "zipcode"
-        else:
-            # It's a city name (possibly with state)
-            location_type = "city"
+        return await self._execute_request(
+            message, location, forecast_type, num_days, using_companion_location
+        )
+
+    # Per location style: the pre-dispatch step and the subject the error log
+    # names. Everything else in a request is shared.
+    _STYLE_HOOKS = {
+        "us": ("_prepare_us_request", "weather command"),
+        "global": ("_prepare_global_request", "global weather command"),
+    }
+
+    def _style_hooks(self) -> tuple:
+        """(prepare, error subject) for the provider's location style."""
+        prepare, subject = self._STYLE_HOOKS[self.provider.location_style]
+        return getattr(self, prepare), subject
+
+    async def _execute_request(self, message: MeshMessage, location: str, forecast_type: str,
+                               num_days: int, using_companion_location: bool) -> bool:
+        """One weather request: the style's pre-dispatch step, then the forecast or the alert list."""
+        prepare, subject = self._style_hooks()
+        location_type = await prepare(message, location, forecast_type)
+        if location_type is None:
+            # The pre-dispatch step already replied.
+            return True
 
         try:
             # Record execution for this user
             self.record_execution(message.sender_id)
 
             # Special handling for "alerts" command
-            if show_full_alerts:
+            if forecast_type == "alerts":
                 # Get alerts only (no weather forecast)
-                lat, lon = None, None
-                if location_type == "coordinates":
-                    try:
-                        lat_str, lon_str = location.split(',')
-                        lat = float(lat_str.strip())
-                        lon = float(lon_str.strip())
-                        if not (-90 <= lat <= 90) or not (-180 <= lon <= 180):
-                            await self.send_response(message, self.translate('commands.wx.error', error="Invalid coordinates"))
-                            return True
-                    except ValueError:
-                        await self.send_response(message, self.translate('commands.wx.error', error=f"Invalid coordinates format: {location}"))
-                        return True
-                elif location_type == "zipcode":
-                    lat, lon = await self._zipcode_to_lat_lon_async(location)
-                    if lat is None or lon is None:
-                        await self.send_response(message, self.translate('commands.wx.no_location_zipcode', location=location))
-                        return True
-                else:  # city
-                    result = await self._city_to_lat_lon_async(location)
-                    if len(result) == 3:
-                        lat, lon, address_info = result
-                    else:
-                        lat, lon = result
-                    if lat is None or lon is None:
-                        region = self.default_state or self.default_country
-                        await self.send_response(message, self.translate('commands.wx.no_location_city', location=location, state=region))
-                        return True
-
-                # Get and display full alert list
-                await self._send_full_alert_list(message, lat, lon)
-                return True
+                return await self._send_alert_list_for(message, location, location_type)
 
             # Get weather data for the location
-            weather_data = await self.get_weather_for_location(location, location_type, forecast_type, num_days, message, using_companion_location=using_companion_location)
+            weather_data = await self.get_weather_for_location(
+                location, location_type, forecast_type, num_days, message,
+                using_companion_location=using_companion_location,
+            )
 
-            # Check if we need to send multiple messages
-            if isinstance(weather_data, tuple) and weather_data[0] == "multi_message":
-                # Send weather data first
-                await self.send_response(message, weather_data[1])
-
-                # Wait for bot TX rate limiter to allow next message
-                rate_limit = self.bot.config.getfloat('Bot', 'bot_tx_rate_limit_seconds', fallback=1.0)
-                # Use a conservative sleep time to avoid rate limiting
-                sleep_time = max(rate_limit + 1.0, 2.0)  # At least 2 seconds, or rate_limit + 1 second
-                await asyncio.sleep(sleep_time)
-
-                # Send the special weather statement (already formatted with prioritization)
-                alert_text = weather_data[2]
-                weather_data[3]
-                await self.send_response(message, alert_text)
-            elif forecast_type == "multiday":
-                # Use message splitting for multi-day forecasts
-                await self._send_multiday_forecast(message, weather_data)
-            else:
-                # Send single message as usual
-                await self.send_response(message, weather_data)
-
-            return True
+            return await self._send_weather_reply(message, weather_data, forecast_type)
 
         except Exception as e:
-            self.logger.error(f"Error in weather command: {e}")
-            await self.send_response(message, self.translate('commands.wx.error', error=str(e)))
+            self.logger.error(f"Error in {subject}: {e}")
+            await self.send_response(message, self.translate(f'{self.translation_ns}.error', error=str(e)))
             return True
 
+    async def _prepare_us_request(self, message: MeshMessage, location: str,
+                                  forecast_type: str) -> Optional[str]:
+        """wx's pre-dispatch step: log the fallback, then name the location type."""
+        self.logger.debug(f"No custom WXSIM source found for location '{location}', using normal weather API")
+
+        if re.match(r'^\s*-?\d+\.?\d*\s*,\s*-?\d+\.?\d*\s*$', location):
+            # It's coordinates (lat,lon format)
+            return "coordinates"
+        if re.match(r'^\s*\d{5}\s*$', location):
+            # It's a zipcode (allow surrounding whitespace; strip later in geocode)
+            return "zipcode"
+        # It's a city name (possibly with state)
+        return "city"
+
+    async def _prepare_global_request(self, message: MeshMessage, location: str,
+                                      forecast_type: str) -> Optional[str]:
+        """gwx's pre-dispatch step: refuse "alerts" before the request is recorded."""
+        if forecast_type == "alerts" and self.alerts_provider is None:
+            await self.send_response(
+                message, self.translate(f'{self.provider.translation_ns}.source_option_not_available')
+            )
+            return None
+        return "city"
+
+    async def _send_alert_list_for(self, message: MeshMessage, location: str, location_type: str) -> bool:
+        """The "alerts" option: the configured alerts provider's full list, or a refusal.
+
+        Both location styles come through here, so "alerts" never reaches a
+        forecast provider and a command without an alerts provider says so
+        instead of failing.
+        """
+        if self.alerts_provider is None:
+            await self.send_response(
+                message, self.translate(f'{self.provider.translation_ns}.source_option_not_available')
+            )
+            return True
+
+        lat, lon = await self._alert_coordinates(message, location, location_type)
+        if lat is None:
+            return True
+
+        # Coverage can do HTTP and sleep, so it runs on a worker thread. Only
+        # NWS shares the NOAA session and its lock; an independent source must
+        # not hold it while it waits on its own API.
+        coverage = await self._alerts_coverage_async(lat, lon)
+        if coverage is not Coverage.COVERED:
+            await self.send_response(message, self.translate(self._alerts_unavailable_key()))
+            return True
+
+        return await self._send_full_alert_list(message, lat, lon)
+
+    async def _alerts_coverage_async(self, lat: float, lon: float) -> Coverage:
+        """The alerts provider's coverage for a point, off the event loop.
+
+        A provider that raises here costs the alert part only: the point is
+        treated as possibly covered, so the list request reports its own fetch
+        error instead of the command failing.
+        """
+        try:
+            if isinstance(self.alerts_provider, NwsAlertsProvider):
+                return await self._run_sync_provider_async(self.alerts_provider.coverage_for, lat, lon)
+            return await asyncio.to_thread(self.alerts_provider.coverage_for, lat, lon)
+        except Exception as error:
+            self.logger.warning(
+                f"Alert coverage lookup failed: {type(error).__name__}: {error}"
+            )
+            return Coverage.COVERED
+
+    def _alerts_unavailable_key(self) -> str:
+        """The reply for an alerts request the provider cannot answer.
+
+        NOAA with the Open-Meteo fallback off has always reported a failed
+        fetch, because NWS alerts are the only source it has. Every other
+        combination says the source does not cover the place.
+        """
+        if (
+            self.provider_name == 'noaa'
+            and self.fallback_provider is None
+            and isinstance(self.alerts_provider, NwsAlertsProvider)
+        ):
+            return f'{self.provider.translation_ns}.error_fetching'
+        return f'{self.provider.translation_ns}.source_option_not_available'
+
+    async def _alert_coordinates(self, message: MeshMessage, location: str,
+                                 location_type: str) -> tuple[Optional[float], Optional[float]]:
+        """Geocode an "alerts" location in the provider's style, replying on failure."""
+        if self.provider.location_style == "global":
+            lat, lon, _address_info, _geocode_result = await self._run_sync_provider_async(
+                self.geocode_location, location
+            )
+            if lat is None or lon is None:
+                await self.send_response(
+                    message, self.translate(f'{self.provider.translation_ns}.no_location', location=location)
+                )
+            return lat, lon
+
+        if location_type == "coordinates":
+            try:
+                lat_str, lon_str = location.split(',')
+                lat = float(lat_str.strip())
+                lon = float(lon_str.strip())
+                if not (-90 <= lat <= 90) or not (-180 <= lon <= 180):
+                    await self.send_response(message, self.translate(f'{self.translation_ns}.error', error="Invalid coordinates"))
+                    return None, None
+                return lat, lon
+            except ValueError:
+                await self.send_response(message, self.translate(f'{self.translation_ns}.error', error=f"Invalid coordinates format: {location}"))
+                return None, None
+
+        if location_type == "zipcode":
+            lat, lon = await self._zipcode_to_lat_lon_async(location)
+            if lat is None or lon is None:
+                await self.send_response(message, self.translate(f'{self.translation_ns}.no_location_zipcode', location=location))
+            return lat, lon
+
+        result = await self._city_to_lat_lon_async(location)
+        if len(result) == 3:
+            lat, lon, _address_info = result
+        else:
+            lat, lon = result
+        if lat is None or lon is None:
+            region = self.default_state or self.default_country
+            await self.send_response(message, self.translate(f'{self.translation_ns}.no_location_city', location=location, state=region))
+        return lat, lon
+
     async def get_weather_for_location(self, location: str, location_type: str, forecast_type: str = "default", num_days: int = 7, message: MeshMessage = None, using_companion_location: bool = False) -> str:
-        """Run the ordered synchronous geocode/NOAA workflow off the event loop."""
-        return await self._run_sync_provider_async(
+        """Run the ordered synchronous geocode/NOAA workflow off the event loop.
+
+        The worker lock is taken inside, around the provider call alone, so an
+        independent alert source is never queried while it is held.
+        """
+        return await asyncio.to_thread(
             self._get_weather_for_location_sync,
             location,
             location_type,
@@ -870,164 +1306,700 @@ class WxCommand(BaseCommand):
             message: The MeshMessage for dynamic length calculation
             using_companion_location: If True, always include location prefix even if same state
         """
+        return self._forecast_for_location(
+            location, location_type, forecast_type, num_days, message, using_companion_location
+        )
+
+    def _forecast_for_location(self, location: str, location_type: str, forecast_type: str = "default",
+                               num_days: int = 7, message: MeshMessage = None,
+                               using_companion_location: bool = False) -> str:
+        """Geocode, forecast and label one request (runs off the event loop).
+
+        The location style picks the lookup and the label; the forecast provider
+        answers, and a point it does not cover goes to the fallback provider,
+        labeled the global way.
+        """
         try:
-            # Convert location to lat/lon based on type
-            if location_type == "coordinates":
-                # Parse coordinates from "lat,lon" format
-                try:
-                    lat_str, lon_str = location.split(',')
-                    lat = float(lat_str.strip())
-                    lon = float(lon_str.strip())
+            reply, lat, lon, location_prefix = self._locate_for_forecast(
+                location, location_type, using_companion_location
+            )
+            if reply is not None:
+                return reply
 
-                    # Validate coordinate ranges
-                    if not (-90 <= lat <= 90):
-                        return self.translate('commands.wx.error', error=f"Invalid latitude: {lat}")
-                    if not (-180 <= lon <= 180):
-                        return self.translate('commands.wx.error', error=f"Invalid longitude: {lon}")
+            # A point the provider already knows it does not cover skips its request.
+            if self.fallback_provider is not None and not self.provider.covers(lat, lon):
+                return self._fallback_reply(location, location_type, lat, lon, forecast_type, num_days, message,
+                                            location_prefix)
 
-                    # Get address_info for location display via reverse geocoding
-                    location_str = self._coordinates_to_location_string(lat, lon)
-                    if location_str:
-                        # Parse the location string to get city and state for address_info
-                        parts = location_str.split(',')
-                        if len(parts) >= 2:
-                            city = parts[0].strip()
-                            state = parts[1].strip()
-                            address_info = {'city': city, 'state': state}
-                        else:
-                            address_info = {'city': location_str}
-                    else:
-                        address_info = {}
-                except ValueError:
-                    return self.translate('commands.wx.error', error=f"Invalid coordinates format: {location}")
-            elif location_type == "zipcode":
-                lat, lon = self.zipcode_to_lat_lon(location)
-                if lat is None or lon is None:
-                    return self.translate('commands.wx.no_location_zipcode', location=location)
-                address_info = None
-            else:  # city
-                result = self.city_to_lat_lon(location)
-                if len(result) == 3:
-                    lat, lon, address_info = result
-                else:
-                    lat, lon = result
-                    address_info = None
-
-                if lat is None or lon is None:
-                    region = self.default_state or self.default_country
-                    return self.translate('commands.wx.no_location_city', location=location, state=region)
-
-                # Check if the found city is in a different state than default
-                actual_city = location
-                actual_state = self.default_state or self.default_country
-                if address_info:
-                    # Try to get the best city name from various address fields
-                    actual_city = (address_info.get('city') or
-                                 address_info.get('town') or
-                                 address_info.get('village') or
-                                 address_info.get('hamlet') or
-                                 address_info.get('municipality') or
-                                 location)
-                    actual_state = address_info.get('state', self.default_state)
-                    # Convert full state name to abbreviation if needed using the us library
-                    if len(actual_state) > 2:
-                        state_abbr, _ = normalize_us_state(actual_state)
-                        if state_abbr:
-                            actual_state = state_abbr
-
-                    # Also check if the default state needs to be converted for comparison
-                    default_state_full = self.default_state
-                    if len(self.default_state) == 2:
-                        # Convert abbreviation to full name for comparison
-                        _, default_state_full = normalize_us_state(self.default_state)
-                        if not default_state_full:
-                            default_state_full = self.default_state
-
-            # Add location info if city is in a different state than default, or if using companion location
-            location_prefix = ""
-            if location_type == "coordinates" and address_info:
-                # For coordinates, always show location if we have address info
-                city = address_info.get('city', '')
-                state = address_info.get('state', '')
-                if city and state:
-                    # Normalize state to abbreviation
-                    state_abbr, _ = normalize_us_state(state)
-                    if state_abbr:
-                        state = state_abbr
-                    location_prefix = f"{city}, {state}: "
-                elif city:
-                    location_prefix = f"{city}: "
-            elif location_type == "city" and address_info:
-                # Compare states (handle both full names and abbreviations)
-                states_different = (actual_state != self.default_state and
-                                  actual_state != default_state_full)
-                # Always show location if using companion location, or if state is different
-                if using_companion_location or states_different:
-                    location_prefix = f"{actual_city}, {actual_state}: " if actual_state else f"{actual_city}: "
-            elif location_type == "zipcode" and using_companion_location:
-                # For zipcode with companion location, try to get city name from reverse geocoding
-                location_str = self._coordinates_to_location_string(lat, lon)
-                if location_str:
-                    location_prefix = f"{location_str}: "
-
-            # Get max message length dynamically
+            # location_prefix is prepended to the formatted body, so it has to come
+            # out of the same frame budget. Formatting the body to the full budget
+            # and then prefixing it overruns the frame by the prefix's own length --
+            # "Lockhart, Texas: " alone is 17 bytes, enough to push an emoji-dense
+            # forecast past the 160-byte firmware limit. The alert text goes out as
+            # its own message and keeps the full budget.
             max_length = self.get_max_message_length(message) if message else 130
+            # The shared session is the provider's, so only its own call is
+            # serialized; geocoding and the alert lookup run outside the lock,
+            # and a provider with its own session does not take it at all.
+            lock = self._sync_provider_lock if self.provider.uses_command_session else nullcontext()
+            with lock:
+                result = self._forecast_or_error(
+                    self.provider, lat, lon, forecast_type, num_days,
+                    self._count_display_width(location_prefix), message,
+                )
+            if result.no_coverage and self.fallback_provider is not None:
+                return self._fallback_reply(location, location_type, lat, lon, forecast_type, num_days, message,
+                                            location_prefix)
+            if (
+                self.failover_provider is not None
+                and not result.no_coverage
+                and not self._answered(self.provider, result, num_days)
+            ):
+                failover = self._failover_forecast(
+                    result, lat, lon, forecast_type, num_days, location_prefix, message
+                )
+                if failover is not None:
+                    return self._labeled_reply(
+                        lat, lon, location_prefix, failover, forecast_type, max_length,
+                        alerts=not self._alerts_share_the_forecast_service(),
+                    )
+            if not result.ok:
+                return self._failed_reply(result.text, lat, lon, forecast_type, max_length)
 
-            # Get weather forecast based on type
-            if forecast_type == "tomorrow":
-                forecast_periods, points_data = self.get_noaa_weather(lat, lon, return_periods=True, max_length=max_length)
-                if forecast_periods == self.ERROR_FETCHING_DATA:
-                    return self.translate('commands.wx.error_fetching')
-                weather = self.format_tomorrow_forecast(forecast_periods, max_length=max_length)
-            elif forecast_type == "multiday":
-                forecast_periods, points_data = self.get_noaa_weather(lat, lon, return_periods=True, max_length=max_length)
-                if forecast_periods == self.ERROR_FETCHING_DATA:
-                    return self.translate('commands.wx.error_fetching')
-                weather = self.format_multiday_forecast(forecast_periods, num_days, max_length=max_length)
-            elif forecast_type == "hourly":
-                hourly_periods, points_data = self.get_noaa_hourly_weather(lat, lon)
-                if hourly_periods == self.ERROR_FETCHING_DATA:
-                    return self.translate('commands.wx.error_fetching')
-                weather = self.format_hourly_forecast(hourly_periods, max_length=max_length)
-            else:  # default
-                weather, points_data = self.get_noaa_weather(lat, lon, max_length=max_length)
-                if weather == self.ERROR_FETCHING_DATA:
-                    return self.translate('commands.wx.error_fetching')
-
-                # Note: Current conditions are now integrated directly into the current period
-                # via _add_period_details() using observation station data
-
-            # Get weather alerts (only for default forecast type to avoid cluttering)
-            if forecast_type == "default":
-                alerts_result = self.get_weather_alerts_noaa(lat, lon, return_full_data=False)
-                if alerts_result == self.ERROR_FETCHING_DATA or alerts_result == self.NO_ALERTS:
-                    pass
-                else:
-                    full_alert_text, abbreviated_alert_text, alert_count = alerts_result
-                    if alert_count > 0:
-                        # Get full alert data for prioritized formatting
-                        alerts_full_result = self.get_weather_alerts_noaa(lat, lon, return_full_data=True)
-                        if alerts_full_result not in [self.ERROR_FETCHING_DATA, self.NO_ALERTS]:
-                            alerts_list, _ = alerts_full_result
-                            # Format with prioritization and summary
-                            formatted_alert_text = self._format_alerts_compact_summary(alerts_list, alert_count, max_length=max_length)
-                        else:
-                            # Fallback to old format
-                            formatted_alert_text = full_alert_text
-
-                        # Always send weather first, then alerts in separate message
-                        self.logger.info(f"Found {alert_count} alerts - using two-message mode")
-                        return ("multi_message", f"{location_prefix}{weather}", formatted_alert_text, alert_count)
-
-            return f"{location_prefix}{weather}"
+            return self._labeled_reply(lat, lon, location_prefix, result, forecast_type, max_length)
 
         except Exception as e:
-            self.logger.error(f"Error getting weather for {location_type} {location}: {e}")
-            return self.translate('commands.wx.error', error=str(e))
+            # wx names the location type; gwx has only one.
+            subject = location if self.provider.location_style == "global" else f"{location_type} {location}"
+            self.logger.error(f"Error getting weather for {subject}: {e}")
+            return self.translate(f'{self.provider.translation_ns}.error', error=str(e))
 
-    async def get_weather_for_zipcode(self, zipcode: str) -> str:
-        """Get weather data for a specific zipcode (legacy method)"""
-        return await self.get_weather_for_location(zipcode, "zipcode")
+    def _forecast_or_error(self, provider: Any, lat: float, lon: float, forecast_type: str,
+                           num_days: int, location_prefix_len: int,
+                           message: Optional[MeshMessage]) -> ForecastReply:
+        """One provider's forecast, with an exception turned into a failed reply.
+
+        A provider that raises must cost the forecast and nothing else: the
+        failure path then still attaches an independent alert summary, and the
+        reply carries the provider's own fetch-error key rather than a traceback.
+        """
+        try:
+            return provider.forecast(
+                lat, lon, forecast_type, min(num_days, provider.max_days), location_prefix_len, message
+            )
+        except Exception as error:
+            self.logger.warning(
+                f"{provider.name} forecast failed: {type(error).__name__}: {error}"
+            )
+            return ForecastReply(
+                text=self.translate(f'{provider.translation_ns}.error_fetching'), ok=False
+            )
+
+    # The replies a provider sends, with ok set, when its source answered with
+    # data it could not format (a missing field, no day for tomorrow). They keep
+    # their location label as they always have, so ok alone cannot tell them
+    # apart from a forecast; failover has to.
+    _UNREADABLE_REPLY_KEYS = (
+        'tomorrow_error', 'tomorrow_not_available', 'multiday_error',
+        'multiday_not_available', 'hourly_not_available',
+    )
+
+    def _answered(self, provider: WeatherProvider, reply: ForecastReply, num_days: int) -> bool:
+        """Whether a reply is a forecast, rather than an error or an unreadable answer."""
+        if not reply.ok:
+            return False
+        # The provider was asked for no more days than it has.
+        num_days = min(num_days, provider.max_days)
+        namespace = provider.translation_ns
+        return reply.text not in {
+            self.translate(f'{namespace}.{key}', num_days=num_days) for key in self._UNREADABLE_REPLY_KEYS
+        }
+
+    def _failover_forecast(self, failed: ForecastReply, lat: float, lon: float, forecast_type: str,
+                           num_days: int, location_prefix: str,
+                           message: Optional[MeshMessage]) -> Optional[ForecastReply]:
+        """The failover provider's answer after the provider failed, or None when it fails too.
+
+        It answers in the provider's units, under the provider's location
+        label, so a reply during an outage reads like any other. A multiday
+        request is capped at the failover's own day limit.
+        """
+        failover = self.failover_provider
+        assert failover is not None
+        self.logger.warning(
+            f"{self.provider.name} forecast failed ({failed.text}); "
+            f"answering {round(lat, 2)},{round(lon, 2)} from {failover.name}"
+        )
+        failover.units = self.provider.units
+        days = min(num_days, failover.max_days)
+        lock = self._sync_provider_lock if failover.uses_command_session else nullcontext()
+        with lock:
+            reply = self._forecast_or_error(
+                failover, lat, lon, forecast_type, days,
+                self._count_display_width(location_prefix), message,
+            )
+        if self._answered(failover, reply, days):
+            return reply
+        self.logger.warning(
+            f"{failover.name} failover failed too ({reply.text}); replying with {self.provider.name}'s error"
+        )
+        return None
+
+    def _locate_for_forecast(self, location: str, location_type: str, using_companion_location: bool) -> tuple:
+        """(error reply or None, lat, lon, location prefix) for a location, in the provider's style."""
+        if self.provider.location_style == "global":
+            return self._locate_global(location)
+        return self._locate_us(location, location_type, using_companion_location)
+
+    def _locate_us(self, location: str, location_type: str, using_companion_location: bool) -> tuple:
+        """wx's location types: coordinates, ZIP code and city, with state labels."""
+        if location_type == "coordinates":
+            return self._locate_coordinates(location)
+        if location_type == "zipcode":
+            return self._locate_zipcode(location, using_companion_location)
+        # An unrecognized type geocodes as a city but never carries the city prefix
+        return self._locate_city(location, using_companion_location, labeled=location_type == "city")
+
+    def _locate_global(self, location: str) -> tuple:
+        """gwx's single lookup: coordinates, ZIP code or city, with a country label."""
+        result = self.geocode_location(location)
+        if not result or result[0] is None or result[1] is None:
+            return self.translate(f'{self.provider.translation_ns}.no_location', location=location), None, None, ""
+        lat, lon, address_info, geocode_result = result
+        return None, lat, lon, self._global_location_prefix(location, address_info or {}, geocode_result)
+
+    def _global_location_prefix(self, location: str, address_info: dict, geocode_result: Any) -> str:
+        """The "City, CC: " label gwx puts in front of a reply, when it adds information."""
+        location_display = ""
+        if self._location_label_adds_information(location, address_info):
+            location_display = self._format_location_display(address_info, geocode_result, location)
+        self.logger.debug(f"Formatted location_display: '{location_display}' from location: '{location}'")
+        return f"{location_display}: " if location_display else ""
+
+    def _labeled_reply(self, lat: float, lon: float, location_prefix: str, result: ForecastReply,
+                       forecast_type: str, max_length: int, alerts: bool = True) -> str | tuple:
+        """The reply with its location label, plus the second message when there is one.
+
+        *alerts* False leaves the alert summary out, for a failover answer whose
+        alerts come from the service that just failed.
+        """
+        weather = f"{location_prefix}{result.text}"
+        if forecast_type != "default":
+            return weather
+
+        # The alerts provider's summary wins over the forecast's own warning; no
+        # configuration produces both today.
+        summary = self._alert_summary(lat, lon, max_length) if alerts else None
+        if summary is not None:
+            # Always send weather first, then alerts in separate message
+            self.logger.info(f"Found {summary.count} alerts - using two-message mode")
+            return ("multi_message", weather, summary.text, summary.count)
+
+        if result.extra:
+            return ("multi_message", weather, result.extra)
+        return weather
+
+    def _alerts_share_the_forecast_service(self) -> bool:
+        """Whether the alerts come from the same service as the forecast.
+
+        NWS alerts are NOAA's own, so a NOAA failure is the whole answer there.
+        Every other alert source is independent of the forecast.
+        """
+        return self.provider_name == 'noaa' and isinstance(self.alerts_provider, NwsAlertsProvider)
+
+    def _failed_reply(self, text: str, lat: float, lon: float, forecast_type: str,
+                      max_length: int) -> str | tuple:
+        """A failed forecast, with a confirmed alert summary when one is independent.
+
+        The error text stays the first message, unlabeled, as it always has; the
+        alerts ride along as the second one. A non-default forecast type never
+        carries alerts, and neither does the NOAA + NWS pairing.
+        """
+        if forecast_type != "default" or self._alerts_share_the_forecast_service():
+            return text
+        summary = self._alert_summary(lat, lon, max_length)
+        if summary is None:
+            return text
+        return ("multi_message", text, summary.text, summary.count)
+
+    def _alert_summary(self, lat: float, lon: float, max_length: int) -> Optional[AlertSummary]:
+        """The alerts provider's confirmed summary for a point, or None.
+
+        Every alerts provider is wrapped here, so a provider that raises costs
+        the alert part of the reply and nothing else: the forecast still goes
+        out, and the failure is logged once as a warning.
+        """
+        alerts = self.alerts_provider
+        if alerts is None:
+            return None
+        try:
+            if not alerts.covers(lat, lon):
+                return None
+            summary = alerts.summary(lat, lon, max_length)
+        except Exception as error:
+            self.logger.warning(
+                f"Alert summary failed: {type(error).__name__}: {error}"
+            )
+            return None
+        if summary is None or summary.count <= 0:
+            return None
+        return summary
+
+    def _fallback_reply(self, location: str, location_type: str, lat: float, lon: float,
+                        forecast_type: str, num_days: int, message: Optional[MeshMessage],
+                        location_prefix: Optional[str] = None):
+        """The Open-Meteo reply for a point outside coverage, labeled the global way.
+
+        A provider with the global location style already labeled the place that
+        way, so that label is kept; a US-style label is rebuilt with the country.
+        """
+        openmeteo = self.fallback_provider
+        # wx's units, [Wx_Command] overrides included, so one command never mixes unit systems.
+        temperature, wind_speed = self._noaa_units()
+        precipitation = self._unit_setting('precipitation_unit', openmeteo.units.precipitation)
+        if precipitation not in ('inch', 'mm'):
+            precipitation = openmeteo.units.precipitation
+        openmeteo.units = WeatherUnits(
+            temperature=temperature, wind_speed=wind_speed, precipitation=precipitation
+        )
+
+        if location_prefix is None or self.provider.location_style != "global":
+            location_prefix = self._fallback_location_prefix(location, location_type)
+        self.logger.info(
+            "%s,%s is outside %s coverage; answering wx from Open-Meteo",
+            round(lat, 2), round(lon, 2),
+            "NWS" if self.provider_name == 'noaa' else "Environment Canada",
+        )
+        max_length = self.get_max_message_length(message) if message else 130
+        reply = self._forecast_or_error(
+            openmeteo, lat, lon, forecast_type, num_days,
+            self._count_display_width(location_prefix), message,
+        )
+        if not reply.ok:
+            # The base sent the error on its own, without the location label.
+            return self._failed_reply(reply.text, lat, lon, forecast_type, max_length)
+        return self._labeled_reply(lat, lon, location_prefix, reply, forecast_type, max_length)
+
+    def _fallback_location_prefix(self, location: str, location_type: str) -> str:
+        """The global-style label for a place a US-style lookup found.
+
+        The label needs the country, which the US-style prefix leaves out. A
+        city's lookup is answered from the geocoding cache the first lookup just
+        filled; a position needs the reverse lookup.
+        """
+        geocode_result = None
+        if location_type == "coordinates" or location_type == "zipcode":
+            _, _, address_info, geocode_result = self.geocode_location(location)
+        else:
+            result = self.city_to_lat_lon(location)
+            address_info = result[2] if len(result) == 3 else None
+        return self._global_location_prefix(location, address_info or {}, geocode_result)
+
+    def geocode_location(self, location: str) -> tuple:
+        """Convert location string to lat/lon with address details.
+
+        Handles both coordinate strings (lat,lon) and city names.
+        Uses geocode_city_sync for proper default state/country handling,
+        which prioritizes locations in the configured default state/country.
+
+        Args:
+            location: Location string (e.g., "Seattle" or "47.6,-122.3").
+
+        Returns:
+            tuple: (lat, lon, address_info, geocode_result) or (None, None, None, None) on failure.
+        """
+        try:
+            # Check if location is coordinates (decimal numbers separated by comma, with optional spaces)
+            # Handle formats like: "47.6,-122.3", "47.6, -122.3", "47.980525, -122.150649", " -47.6 , 122.3 "
+            if self._COORDINATES_RE.match(location):
+                return self._geocode_coordinates(location)
+
+            # US ZIP code (5 digits): use geocode_zipcode_sync so the query is "zip, US"
+            # and we don't get non‑US matches (e.g. "98104" -> Lithuania) from Nominatim.
+            if self._ZIP_RE.match(location.strip()):
+                return self._geocode_zipcode(location)
+
+            return self._geocode_city(location)
+
+        except Exception as e:
+            self.logger.error(f"Error geocoding location {location}: {e}")
+            return None, None, None, None
+
+    def _geocode_coordinates(self, location: str) -> tuple:
+        """geocode_location for a "lat,lon" string: validate, then reverse geocode for a label."""
+        # Parse lat,lon coordinates
+        try:
+            lat_str, lon_str = location.split(',')
+            lat = float(lat_str.strip())
+            lon = float(lon_str.strip())
+
+            # Validate coordinate ranges
+            if not (-90 <= lat <= 90):
+                self.logger.warning(f"Invalid latitude: {lat}. Must be between -90 and 90.")
+                return None, None, None, None
+            if not (-180 <= lon <= 180):
+                self.logger.warning(f"Invalid longitude: {lon}. Must be between -180 and 180.")
+                return None, None, None, None
+
+            # Get address info via reverse geocoding
+            address_info = None
+            geocode_result = None
+            try:
+                reverse_location = rate_limited_nominatim_reverse_sync(
+                    self.bot, f"{lat}, {lon}", timeout=10
+                )
+                if reverse_location:
+                    geocode_result = reverse_location
+                    address_info = reverse_location.raw.get('address', {})
+            except Exception as e:
+                self.logger.debug(f"Reverse geocoding failed for coordinates: {e}")
+                address_info = {}
+
+            return lat, lon, address_info or {}, geocode_result
+        except ValueError:
+            self.logger.warning(f"Invalid coordinates format: {location}")
+            return None, None, None, None
+
+    def _geocode_zipcode(self, location: str) -> tuple:
+        """geocode_location for a US ZIP code (never falls through to a city lookup)."""
+        lat, lon = geocode_zipcode_sync(
+            self.bot, location,
+            default_country=self.default_country,
+            timeout=10
+        )
+        if lat is not None and lon is not None:
+            # A ZIP code is not named in the reply (as in wx), so no reverse lookup,
+            # unless [Weather] always_show_location asks for every place to be named.
+            if not self.always_show_location:
+                return lat, lon, {}, None
+            try:
+                reverse_location = rate_limited_nominatim_reverse_sync(
+                    self.bot, f"{lat}, {lon}", timeout=10
+                )
+            except Exception as e:
+                self.logger.debug(f"Reverse geocoding failed for ZIP code {location}: {e}")
+                reverse_location = None
+            if reverse_location:
+                return lat, lon, reverse_location.raw.get('address', {}) or {}, reverse_location
+            return lat, lon, {}, None
+        # Invalid or unknown US ZIP; do not fall through to city (avoids foreign matches)
+        return None, None, None, None
+
+    def _geocode_city(self, location: str) -> tuple:
+        """geocode_location for a place name, preferring the default state and country."""
+        # Use the shared geocode_city_sync function which properly handles
+        # default state and country for city disambiguation
+        # This ensures "olympia" matches Olympia, WA (not Greece) when default_state=WA
+        lat, lon, address_info = geocode_city_sync(
+            self.bot, location,
+            default_state=self.default_state,
+            default_country=self.default_country,
+            include_address_info=True,
+            timeout=10
+        )
+
+        if lat is None or lon is None:
+            return None, None, None, None
+
+        # Get full geocode result for display name formatting
+        # Try reverse geocoding to get the full result object
+        geocode_result = None
+        try:
+            reverse_location = rate_limited_nominatim_reverse_sync(
+                self.bot, f"{lat}, {lon}", timeout=10
+            )
+            if reverse_location:
+                geocode_result = reverse_location
+        except Exception:
+            # If reverse geocoding fails, we still have lat/lon and address_info
+            pass
+
+        return lat, lon, address_info or {}, geocode_result
+
+    def _location_label_adds_information(self, location: str, address_info: Optional[dict]) -> bool:
+        """Whether the reply should name the place, as wx decides: only when it adds information.
+
+        Coordinates (typed, or the sender's or bot's own position) are named when a
+        place was found for them. A ZIP code is not named. A city is named when it
+        resolved to another country than [Weather] default_country or, in the US, to
+        another state than default_state (or no default_state is set).
+
+        With [Weather] always_show_location, any place a lookup found is named.
+        """
+        if not address_info:
+            return False
+        is_zip = bool(self._ZIP_RE.match(location.strip()))
+        if is_zip and not self.always_show_location:
+            return False
+        if is_zip or self._COORDINATES_RE.match(location):
+            # Without a place name the label would only repeat the ZIP code or coordinates.
+            return any(address_info.get(field) for field in ('city', 'town', 'village', 'municipality', 'city_district'))
+        if self.always_show_location:
+            return True
+        country = (address_info.get('country_code') or '').upper()
+        default_country = (self.default_country or '').strip().upper()
+        if country and default_country and country != default_country:
+            return True
+        if country != 'US':
+            return False
+        state = address_info.get('state') or ''
+        if not state or not self.default_state:
+            return bool(state)
+        return self._state_key(state) != self._state_key(self.default_state)
+
+    def _state_key(self, state: str) -> str:
+        """A US state as its abbreviation, for comparing "Washington" with "WA"."""
+        abbreviation, _ = normalize_us_state(state)
+        return (abbreviation or self._get_state_abbreviation(state.strip())).upper()
+
+    def _format_location_display(self, address_info: dict, geocode_result: Any, fallback: str) -> str:
+        """Format location name for display from address info - returns 'City, CountryCode' format.
+
+        Args:
+            address_info: Dictionary containing address details.
+            geocode_result: Full geocode result object.
+            fallback: Fallback location string if detailed info is missing.
+
+        Returns:
+            str: Formatted location string (e.g., "Seattle, US").
+        """
+        # Get country code first (prefer this over full country name)
+        country_code = ''
+        if address_info:
+            country_code = address_info.get('country_code', '').upper()
+
+        city = self._display_city(address_info, geocode_result)
+
+        # For US locations, include state abbreviation
+        if country_code == 'US':
+            state = None
+            if address_info:
+                state = address_info.get('state')
+            if city and state:
+                state_abbrev = self._get_state_abbreviation(state)
+                return f"{city}, {state_abbrev}"
+            elif city:
+                return f"{city}, US"
+
+        # For international locations, always use country code if available
+        if city:
+            if country_code:
+                return f"{city}, {country_code}"
+            elif address_info and address_info.get('country'):
+                # Fallback to country name if no code available
+                country = address_info.get('country')
+                # Shorten very long country names
+                if len(country) > 15:
+                    return f"{city}, {country[:15]}"
+                return f"{city}, {country}"
+            else:
+                return city
+
+        return self._fallback_location_label(fallback, country_code)
+
+    def _display_city(self, address_info: dict, geocode_result: Any) -> Optional[str]:
+        """The city part of _format_location_display: address fields, then display_name."""
+        # Try to get city name from address_info (this is more reliable than display_name)
+        city = None
+        if address_info:
+            # Try various address fields in order of preference
+            city = (address_info.get('city') or
+                    address_info.get('town') or
+                    address_info.get('village') or
+                    address_info.get('municipality') or
+                    address_info.get('city_district'))
+
+            # If we still don't have a city, try parsing from display_name
+            if not city and geocode_result and hasattr(geocode_result, 'raw'):
+                display_name = geocode_result.raw.get('display_name', '')
+                if display_name:
+                    # Parse display_name - usually format is "Place, City, State/Province, Country"
+                    # We want the city, not the specific place
+                    parts = [p.strip() for p in display_name.split(',')]
+                    # Skip the first part (specific location) and look for city in later parts
+                    for i, part in enumerate(parts[1:], 1):
+                        # Check if this part looks like a city (not a state/province or country)
+                        if i < len(parts) - 1:  # Not the last part (country)
+                            city = part
+                            break
+
+        # If still no city, try extracting from display_name first part (but clean it up)
+        if not city and geocode_result and hasattr(geocode_result, 'raw'):
+            display_name = geocode_result.raw.get('display_name', '')
+            if display_name:
+                parts = [p.strip() for p in display_name.split(',')]
+                if parts:
+                    # Take first part but try to extract city name
+                    first_part = parts[0]
+                    # Remove common venue/location suffixes
+                    for suffix in [' Terminal', ' Station', ' Airport', ' Hotel', ' Building',
+                                   ' Plaza', ' Center', ' Centre', ' Park', ' Square']:
+                        if suffix in first_part:
+                            first_part = first_part.replace(suffix, '').strip()
+                    city = first_part
+
+        return city
+
+    def _fallback_location_label(self, fallback: str, country_code: str) -> str:
+        """_format_location_display's label when no city was found: built from the input."""
+        # Final fallback: try to extract from input and capitalize
+        if fallback:
+            # Try to extract city name from input (before first comma if present)
+            parts = fallback.split(',')
+            city_part = parts[0].strip().title()
+            # Remove common suffixes
+            for suffix in [' Terminal', ' Station', ' Airport', ' Hotel', ' Building']:
+                if suffix in city_part:
+                    city_part = city_part.replace(suffix, '').strip()
+
+            if country_code:
+                return f"{city_part}, {country_code}"
+            elif len(parts) > 1:
+                # Try to get country from input
+                country_part = parts[-1].strip()
+                return f"{city_part}, {country_part[:10]}"  # Limit country name length
+            return city_part
+
+        return fallback.title()
+
+    def _get_state_abbreviation(self, state: str) -> str:
+        """Convert full state name to abbreviation.
+
+        Args:
+            state: Full state name (e.g., "Washington").
+
+        Returns:
+            str: Two-letter state abbreviation (e.g., "WA") or original string if not found.
+        """
+        state_map = {
+            'Washington': 'WA', 'California': 'CA', 'New York': 'NY', 'Texas': 'TX',
+            'Florida': 'FL', 'Illinois': 'IL', 'Pennsylvania': 'PA', 'Ohio': 'OH',
+            'Georgia': 'GA', 'North Carolina': 'NC', 'Michigan': 'MI', 'New Jersey': 'NJ',
+            'Virginia': 'VA', 'Tennessee': 'TN', 'Indiana': 'IN', 'Arizona': 'AZ',
+            'Massachusetts': 'MA', 'Missouri': 'MO', 'Maryland': 'MD', 'Wisconsin': 'WI',
+            'Colorado': 'CO', 'Minnesota': 'MN', 'South Carolina': 'SC', 'Alabama': 'AL',
+            'Louisiana': 'LA', 'Kentucky': 'KY', 'Oregon': 'OR', 'Oklahoma': 'OK',
+            'Connecticut': 'CT', 'Utah': 'UT', 'Iowa': 'IA', 'Nevada': 'NV',
+            'Arkansas': 'AR', 'Mississippi': 'MS', 'Kansas': 'KS', 'New Mexico': 'NM',
+            'Nebraska': 'NE', 'West Virginia': 'WV', 'Idaho': 'ID', 'Hawaii': 'HI',
+            'New Hampshire': 'NH', 'Maine': 'ME', 'Montana': 'MT', 'Rhode Island': 'RI',
+            'Delaware': 'DE', 'South Dakota': 'SD', 'North Dakota': 'ND', 'Alaska': 'AK',
+            'Vermont': 'VT', 'Wyoming': 'WY'
+        }
+        return state_map.get(state, state)
+
+    def _locate_coordinates(self, location: str) -> tuple:
+        """(error reply or None, lat, lon, location prefix) for a "lat,lon" location."""
+        # Parse coordinates from "lat,lon" format
+        try:
+            lat_str, lon_str = location.split(',')
+            lat = float(lat_str.strip())
+            lon = float(lon_str.strip())
+
+            # Validate coordinate ranges
+            if not (-90 <= lat <= 90):
+                return self.translate(f'{self.translation_ns}.error', error=f"Invalid latitude: {lat}"), None, None, ""
+            if not (-180 <= lon <= 180):
+                return self.translate(f'{self.translation_ns}.error', error=f"Invalid longitude: {lon}"), None, None, ""
+
+            # Get address_info for location display via reverse geocoding
+            location_str = self._coordinates_to_location_string(lat, lon)
+            if location_str:
+                # Parse the location string to get city and state for address_info
+                parts = location_str.split(',')
+                if len(parts) >= 2:
+                    city = parts[0].strip()
+                    state = parts[1].strip()
+                    address_info = {'city': city, 'state': state}
+                else:
+                    address_info = {'city': location_str}
+            else:
+                address_info = {}
+        except ValueError:
+            return self.translate(f'{self.translation_ns}.error', error=f"Invalid coordinates format: {location}"), None, None, ""
+
+        location_prefix = ""
+        if address_info:
+            # For coordinates, always show location if we have address info
+            city = address_info.get('city', '')
+            state = address_info.get('state', '')
+            if city and state:
+                # Normalize state to abbreviation
+                state_abbr, _ = normalize_us_state(state)
+                if state_abbr:
+                    state = state_abbr
+                location_prefix = f"{city}, {state}: "
+            elif city:
+                location_prefix = f"{city}: "
+        return None, lat, lon, location_prefix
+
+    def _locate_zipcode(self, location: str, using_companion_location: bool) -> tuple:
+        """(error reply or None, lat, lon, location prefix) for a zipcode location."""
+        lat, lon = self.zipcode_to_lat_lon(location)
+        if lat is None or lon is None:
+            return self.translate(f'{self.translation_ns}.no_location_zipcode', location=location), None, None, ""
+
+        location_prefix = ""
+        if using_companion_location or self.always_show_location:
+            # For zipcode with companion location, try to get city name from reverse geocoding
+            location_str = self._coordinates_to_location_string(lat, lon)
+            if location_str:
+                location_prefix = f"{location_str}: "
+        return None, lat, lon, location_prefix
+
+    def _locate_city(self, location: str, using_companion_location: bool, labeled: bool = True) -> tuple:
+        """(error reply or None, lat, lon, location prefix) for a city location."""
+        result = self.city_to_lat_lon(location)
+        if len(result) == 3:
+            lat, lon, address_info = result
+        else:
+            lat, lon = result
+            address_info = None
+
+        if lat is None or lon is None:
+            region = self.default_state or self.default_country
+            return self.translate(f'{self.translation_ns}.no_location_city', location=location, state=region), None, None, ""
+
+        # Check if the found city is in a different state than default
+        actual_city = location
+        actual_state = self.default_state or self.default_country
+        if address_info:
+            # Try to get the best city name from various address fields
+            actual_city = (address_info.get('city') or
+                         address_info.get('town') or
+                         address_info.get('village') or
+                         address_info.get('hamlet') or
+                         address_info.get('municipality') or
+                         location)
+            actual_state = address_info.get('state', self.default_state)
+            # Convert full state name to abbreviation if needed using the us library
+            if len(actual_state) > 2:
+                state_abbr, _ = normalize_us_state(actual_state)
+                if state_abbr:
+                    actual_state = state_abbr
+
+            # Also check if the default state needs to be converted for comparison
+            default_state_full = self.default_state
+            if len(self.default_state) == 2:
+                # Convert abbreviation to full name for comparison
+                _, default_state_full = normalize_us_state(self.default_state)
+                if not default_state_full:
+                    default_state_full = self.default_state
+
+        # Add location info if city is in a different state than default, or if using companion location
+        location_prefix = ""
+        if labeled and address_info:
+            # Compare states (handle both full names and abbreviations)
+            states_different = (actual_state != self.default_state and
+                              actual_state != default_state_full)
+            # Always show location if using companion location, or if state is different
+            if using_companion_location or states_different or self.always_show_location:
+                location_prefix = f"{actual_city}, {actual_state}: " if actual_state else f"{actual_city}: "
+        return None, lat, lon, location_prefix
+
+    def _noaa_forecast_body(self, lat: float, lon: float, forecast_type: str, num_days: int, body_max_length: int) -> tuple:
+        """(error reply or None, formatted forecast) for one forecast type."""
+        return self._noaa._noaa_forecast_body(lat, lon, forecast_type, num_days, body_max_length)
 
     def zipcode_to_lat_lon(self, zipcode: str) -> tuple:
         """Convert zipcode to latitude and longitude"""
@@ -1052,7 +2024,8 @@ class WxCommand(BaseCommand):
                 include_address_info=True, timeout=10
             )
 
-            if lat and lon:
+            # Explicit None checks: 0 is a valid latitude (equator) or longitude (prime meridian).
+            if lat is not None and lon is not None:
                 return lat, lon, address_info or {}
             else:
                 return None, None, None
@@ -1062,6 +2035,15 @@ class WxCommand(BaseCommand):
 
     async def _city_to_lat_lon_async(self, city: str) -> tuple:
         return await self._run_sync_provider_async(self.city_to_lat_lon, city)
+
+    def _noaa_fetch(self, url: str, what: str, point: Optional[tuple[float, float]] = None):
+        """GET *url* through the NOAA session; None, after a warning naming *what*,
+        on an HTTP error status, a timeout or a connection error.
+
+        With the Open-Meteo fallback on, a *point* request also records whether
+        NWS covers that point.
+        """
+        return self._noaa._noaa_fetch(url, what, point)
 
     def get_noaa_weather(self, lat: float, lon: float, return_periods: bool = False, max_length: int = 130) -> tuple:
         """Get weather forecast from NOAA and return both weather string and points data
@@ -1075,388 +2057,47 @@ class WxCommand(BaseCommand):
         Returns:
             Tuple of (weather_string_or_periods, points_data)
         """
-        try:
-            # Round coordinates to 4 decimal places to avoid API redirects
-            lat_rounded = round(lat, 4)
-            lon_rounded = round(lon, 4)
+        return self._noaa.get_noaa_weather(lat, lon, return_periods, max_length)
 
-            # Get weather data from NOAA
-            weather_api = f"https://api.weather.gov/points/{lat_rounded},{lon_rounded}"
+    def _noaa_current_summary(self, current: dict, weather_json: dict, max_length: int) -> str:
+        """The current period's line: name, sky, temperature, wind and as many details as fit."""
+        return self._noaa._noaa_current_summary(current, weather_json, max_length)
 
-            # Get the forecast URL (with retry logic)
-            try:
-                weather_data = self.noaa_session.get(weather_api, timeout=self.url_timeout)
-                if not weather_data.ok:
-                    self.logger.warning(f"Error fetching weather data from NOAA: HTTP {weather_data.status_code}")
-                    return self.ERROR_FETCHING_DATA, None
-            except (requests.exceptions.Timeout, requests.exceptions.ConnectionError) as e:
-                self.logger.warning(f"Timeout/connection error fetching weather data from NOAA: {e}")
-                return self.ERROR_FETCHING_DATA, None
+    def _append_noaa_tomorrow(self, weather: str, period: dict, is_current_tonight: bool, is_current_night: bool, max_length: int) -> str:
+        """``weather`` with the Tomorrow period appended when it fits; a night reply shortens its text and is more lenient."""
+        return self._noaa._append_noaa_tomorrow(weather, period, is_current_tonight, is_current_night, max_length)
 
-            weather_json = weather_data.json()
-            forecast_url = weather_json['properties']['forecast']
+    def _append_noaa_period(self, weather: str, period: dict, max_length: int) -> str:
+        """``weather`` with a Today or Tonight period appended when it fits.
 
-            # Get the forecast (with retry logic)
-            try:
-                forecast_data = self.noaa_session.get(forecast_url, timeout=self.url_timeout)
-                if not forecast_data.ok:
-                    self.logger.warning(f"Error fetching weather forecast from NOAA: HTTP {forecast_data.status_code}")
-                    return self.ERROR_FETCHING_DATA, None
-            except (requests.exceptions.Timeout, requests.exceptions.ConnectionError) as e:
-                self.logger.warning(f"Timeout/connection error fetching weather forecast from NOAA: {e}")
-                return self.ERROR_FETCHING_DATA, None
+        The period gets wind and details only while the reply so far leaves room,
+        so the current period keeps its full details first.
+        """
+        return self._noaa._append_noaa_period(weather, period, max_length)
 
-            forecast_json = forecast_data.json()
-            forecast = forecast_json['properties']['periods']
+    def _noaa_followup_periods(self, forecast: list, current: dict) -> tuple:
+        """The ``(index, period)`` pairs for Today, Tonight and Tomorrow after ``current``, and whether
+        ``current`` is Tonight or any night period: ``(today, tonight, tomorrow, is_tonight, is_night)``."""
+        return self._noaa._noaa_followup_periods(forecast, current)
 
-            # If return_periods is True, return the periods array directly
-            if return_periods:
-                if not forecast:
-                    return self.ERROR_FETCHING_DATA, None
-                return forecast, weather_json
+    def _noaa_period_str(self, period: dict, forecast_text: Optional[str] = None) -> Optional[str]:
+        """``" | Name: <emoji><forecast> <high/low or temp°>"`` for a forecast period.
 
-            # Format the forecast - focus on current conditions and key info
-            if not forecast:
-                return "No forecast data available", weather_json
+        None when the period has no temperature or no short forecast.
+        ``forecast_text`` replaces the short forecast in the text (the emoji
+        still comes from the short forecast).
+        """
+        return self._noaa._noaa_period_str(period, forecast_text)
 
-            current = forecast[0]
-            day_name = self._noaa_period_display_name(current)
-            temp = current.get('temperature', 'N/A')
-            temp_unit = current.get('temperatureUnit', 'F')
-            short_forecast = current.get('shortForecast', 'Unknown')
-            wind_speed = current.get('windSpeed', '')
-            wind_direction = current.get('windDirection', '')
-            detailed_forecast = current.get('detailedForecast', '')
+    def _noaa_period_wind(self, weather: str, period_str: str, period: dict, threshold: int, max_length: int) -> str:
+        """Append the period's wind to ``period_str`` when ``weather + period_str`` is under ``threshold``
+        display columns and the result still fits ``max_length``."""
+        return self._noaa._noaa_period_wind(weather, period_str, period, threshold, max_length)
 
-            # Extract additional useful info from detailed forecast
-            self.extract_humidity(detailed_forecast)
-            precip_chance = self.extract_precip_chance(detailed_forecast)
-
-            # Create compact but complete weather string with emoji
-            weather_emoji = self.get_weather_emoji(short_forecast)
-            weather = f"{day_name}: {weather_emoji}{short_forecast} {temp}°{temp_unit}"
-
-            # Add wind info if available
-            if wind_speed and wind_direction:
-                wind_match = re.search(r'(\d+)', wind_speed)
-                if wind_match:
-                    wind_num = wind_match.group(1)
-                    wind_dir = self.abbreviate_wind_direction(wind_direction)
-                    if wind_dir:
-                        weather += f" {wind_dir}{wind_num}"
-
-            # PRIORITIZE: Add all available details to current period first
-            # Get observation station data for more accurate current conditions
-            observation_data = self.get_observation_data(weather_json)
-
-            # Use most of the max_length limit (max_length - 10 chars) to ensure current period gets full details
-            # Additional periods will only be added if there's remaining space
-            # Pass observation_data to use real-time station data instead of parsing from text
-            current_period_max = max_length - 10
-            weather = self._add_period_details(weather, detailed_forecast, 0, max_length=current_period_max, observation_data=observation_data)
-
-            # Also add precipitation chance if available (not in helper function)
-            if precip_chance and self._count_display_width(weather) < current_period_max:
-                weather += f" 🌦️{precip_chance}%"
-
-            # Also add UV index if available (not in helper function)
-            uv_index = self.extract_uv_index(detailed_forecast)
-            if uv_index and self._count_display_width(weather) < current_period_max:
-                weather += f" UV{uv_index}"
-
-            # Add next period (Today, Tonight) and Tomorrow if available
-            # First, find Today, Tonight, and Tomorrow periods
-            today_period = None
-            tonight_period = None
-            tomorrow_period = None
-            current_period_name = current.get('name', '').lower()
-            is_current_tonight = 'tonight' in current_period_name
-            is_current_night = any(word in current_period_name for word in ['tonight', 'overnight', 'night'])
-
-            # Check if current period is a night period (Overnight, Tonight, etc.)
-            # If so, we should prioritize showing the upcoming daytime period (Today)
-            for i, period in enumerate(forecast):
-                period_name = period.get('name', '').lower()
-                # Look for "Today" period (daytime forecast)
-                if 'today' in period_name and today_period is None and i > 0:
-                    # Make sure it's not a night period
-                    if 'night' not in period_name and 'tonight' not in period_name:
-                        today_period = (i, period)
-                elif 'tonight' in period_name and tonight_period is None:
-                    tonight_period = (i, period)
-                elif 'tomorrow' in period_name and tomorrow_period is None:
-                    tomorrow_period = (i, period)
-
-            # If current is a night period and we haven't found Today yet, look for next daytime period
-            if is_current_night and not today_period:
-                # Look for the next period that's not a night period
-                for i, period in enumerate(forecast):
-                    if i > 0:  # Skip current period
-                        period_name = period.get('name', '').lower()
-                        # Look for daytime periods (Today, or day names without "night")
-                        if 'today' in period_name and 'night' not in period_name:
-                            today_period = (i, period)
-                            break
-                        # Also check for day names that aren't night periods
-                        day_names = ['monday', 'tuesday', 'wednesday', 'thursday', 'friday', 'saturday', 'sunday']
-                        if any(day in period_name for day in day_names) and 'night' not in period_name:
-                            today_period = (i, period)
-                            break
-
-            # If current is Tonight and we haven't found Tomorrow yet, look for next day's periods
-            if is_current_tonight and not tomorrow_period:
-                # If today_period is a day name (not "Today"), look for the next period after it
-                if today_period:
-                    period_name_lower = today_period[1].get('name', '').lower()
-                    day_names = ['monday', 'tuesday', 'wednesday', 'thursday', 'friday', 'saturday', 'sunday']
-                    if any(day in period_name_lower for day in day_names) and 'today' not in period_name_lower:
-                        # today_period is actually tomorrow's daytime period - look for the night period after it
-                        today_period_index = today_period[0]
-                        # Look for the next period after today_period (should be the night period for that day)
-                        for i, period in enumerate(forecast):
-                            if i > today_period_index:  # Look for periods after today_period
-                                period_name = period.get('name', '').lower()
-                                # Look for the night period for the same day, or the next day
-                                if any(word in period_name for word in ['night', 'tomorrow', 'monday', 'tuesday', 'wednesday', 'thursday', 'friday', 'saturday', 'sunday']):
-                                    tomorrow_period = (i, period)
-                                    break
-                        # If we didn't find a night period, use today_period as tomorrow_period
-                        if not tomorrow_period:
-                            tomorrow_period = today_period
-                    else:
-                        # Look for periods after Tonight (next day)
-                        for i, period in enumerate(forecast):
-                            if i > 0:  # Skip current period
-                                period_name = period.get('name', '').lower()
-                                # Skip if this period is already set as today_period (avoid duplicates)
-                                if today_period and today_period[0] == i:
-                                    continue
-                                # Look for tomorrow, next day, or day names
-                                if any(word in period_name for word in ['tomorrow', 'monday', 'tuesday', 'wednesday', 'thursday', 'friday', 'saturday', 'sunday']):
-                                    tomorrow_period = (i, period)
-                                    break
-                else:
-                    # Look for periods after Tonight (next day)
-                    for i, period in enumerate(forecast):
-                        if i > 0:  # Skip current period
-                            period_name = period.get('name', '').lower()
-                            # Look for tomorrow, next day, or day names
-                            if any(word in period_name for word in ['tomorrow', 'monday', 'tuesday', 'wednesday', 'thursday', 'friday', 'saturday', 'sunday']):
-                                tomorrow_period = (i, period)
-                                break
-
-            # If current is a night period, prioritize adding Today (the upcoming daytime)
-            # When today_period is a day name (like "Tuesday"), we still add it as tomorrow's daytime period
-            if is_current_night and today_period:
-                period = today_period[1]
-                # Always add today_period - it represents tomorrow's daytime when current is Tonight
-                period_name = self._noaa_period_display_name(period)
-                period_temp = period.get('temperature', '')
-                period_short = period.get('shortForecast', '')
-                period_detailed = period.get('detailedForecast', '')
-                period_wind_speed = period.get('windSpeed', '')
-                period_wind_direction = period.get('windDirection', '')
-
-                if period_temp and period_short:
-                    # Try to get high/low
-                    period_high_low = self.extract_high_low(
-                        period_detailed, self._noaa_period_temp_symbol(period)
-                    )
-
-                    period_emoji = self.get_weather_emoji(period_short)
-                    if period_high_low:
-                        period_str = f" | {period_name}: {period_emoji}{period_short} {period_high_low}"
-                    else:
-                        period_str = f" | {period_name}: {period_emoji}{period_short} {period_temp}°"
-
-                    # Add wind info if space allows (using display width)
-                    if period_wind_speed and period_wind_direction:
-                        test_str = weather + period_str
-                        if self._count_display_width(test_str) < max_length - 10:
-                            wind_match = re.search(r'(\d+)', period_wind_speed)
-                            if wind_match:
-                                wind_num = wind_match.group(1)
-                                wind_dir = self.abbreviate_wind_direction(period_wind_direction)
-                                if wind_dir:
-                                    wind_info = f" {wind_dir}{wind_num}"
-                                    if self._count_display_width(test_str + wind_info) <= max_length:
-                                        period_str += wind_info
-
-                    # Add additional details (humidity, dew point, visibility, etc.)
-                    # But only if current period isn't too long - prioritize current period details
-                    current_weather_len = self._count_display_width(weather)
-                    # Only add details to additional periods if current period is under max_length - 20 chars
-                    # This ensures we prioritize current period details first
-                    if current_weather_len < max_length - 20:
-                        period_str = self._add_period_details(period_str, period_detailed, current_weather_len, max_length=max_length)
-
-                    # Only add if we have space (using display width)
-                    # Be more conservative - only add if current period is reasonable length
-                    if current_weather_len < max_length - 20 and self._count_display_width(weather + period_str) <= max_length:
-                        weather += period_str
-
-            # Add Tonight if it's the immediate next period (and current is not already Tonight)
-            # If we already added Today, we can still add Tonight if it's the next period after Today
-            if tonight_period and not is_current_tonight:
-                # Only add if it's the immediate next period, or if current is night and we haven't added Today yet
-                should_add_tonight = False
-                if is_current_night and today_period:
-                    # If current is night and we added Today, check if Tonight comes after Today
-                    if tonight_period[0] > today_period[0]:
-                        should_add_tonight = True
-                elif tonight_period[0] == 1:
-                    # If current is not night, Tonight should be the immediate next period
-                    should_add_tonight = True
-
-                if should_add_tonight:
-                    period = tonight_period[1]
-                    period_name = self._noaa_period_display_name(period)
-                    period_temp = period.get('temperature', '')
-                    period_short = period.get('shortForecast', '')
-                    period_detailed = period.get('detailedForecast', '')
-                    period_wind_speed = period.get('windSpeed', '')
-                    period_wind_direction = period.get('windDirection', '')
-
-                    if period_temp and period_short:
-                        # Try to get high/low
-                        period_high_low = self.extract_high_low(
-                            period_detailed, self._noaa_period_temp_symbol(period)
-                        )
-
-                        period_emoji = self.get_weather_emoji(period_short)
-                        if period_high_low:
-                            period_str = f" | {period_name}: {period_emoji}{period_short} {period_high_low}"
-                        else:
-                            period_str = f" | {period_name}: {period_emoji}{period_short} {period_temp}°"
-
-                        # Add wind info if space allows (using display width)
-                        if period_wind_speed and period_wind_direction:
-                            test_str = weather + period_str
-                            if self._count_display_width(test_str) < max_length - 10:
-                                wind_match = re.search(r'(\d+)', period_wind_speed)
-                                if wind_match:
-                                    wind_num = wind_match.group(1)
-                                    wind_dir = self.abbreviate_wind_direction(period_wind_direction)
-                                    if wind_dir:
-                                        wind_info = f" {wind_dir}{wind_num}"
-                                        if self._count_display_width(test_str + wind_info) <= max_length:
-                                            period_str += wind_info
-
-                    # Add additional details (humidity, dew point, visibility, etc.)
-                    # But only if current period isn't too long - prioritize current period details
-                    current_weather_len = self._count_display_width(weather)
-                    # Only add details to additional periods if current period is under max_length - 20 chars
-                    # This ensures we prioritize current period details first
-                    if current_weather_len < max_length - 20:
-                        period_str = self._add_period_details(period_str, period_detailed, current_weather_len, max_length=max_length)
-
-                    # Only add if we have space (using display width)
-                    # Be more conservative - only add if current period is reasonable length
-                    if current_weather_len < max_length - 20 and self._count_display_width(weather + period_str) <= max_length:
-                        weather += period_str
-
-            # Always try to add Tomorrow if available (especially if current is Tonight)
-            # Prioritize adding Tomorrow when current is Tonight to use more of the available message length
-            if tomorrow_period:
-                period = tomorrow_period[1]
-                period_name = self._noaa_period_display_name(period)
-                period_temp = period.get('temperature', '')
-                period_short = period.get('shortForecast', '')
-                period_detailed = period.get('detailedForecast', '')
-                period_wind_speed = period.get('windSpeed', '')
-                period_wind_direction = period.get('windDirection', '')
-
-                if period_temp and period_short:
-                    # Try to get high/low for tomorrow
-                    period_high_low = self.extract_high_low(
-                        period_detailed, self._noaa_period_temp_symbol(period)
-                    )
-
-                    # Abbreviate forecast text if it's too long (especially when current is a night period)
-                    abbreviated_forecast = period_short
-                    if (is_current_tonight or is_current_night) and len(period_short) > 20:
-                        # Try to shorten forecast text to fit more info
-                        # Remove transitional words and keep meaningful conditions
-                        words = period_short.split()
-                        # Transitional words to skip
-                        transitions = {'then', 'and', 'or', 'becoming', 'followed', 'by', 'with'}
-
-                        # If there's a "then" pattern, take first condition and last significant condition
-                        if 'then' in words:
-                            then_index = words.index('then')
-                            # Take first condition (before "then")
-                            first_part = words[:then_index]
-                            # Take last significant condition (after "then", skip small words)
-                            if then_index + 1 < len(words):
-                                last_part = [w for w in words[then_index + 1:] if w.lower() not in transitions]
-                                # Combine: first condition + last significant condition (max 2 words)
-                                if last_part:
-                                    abbreviated_forecast = ' '.join(first_part)
-                                    if len(last_part) <= 2:
-                                        abbreviated_forecast += ' ' + ' '.join(last_part)
-                                    else:
-                                        # Take last 2 words of the last part
-                                        abbreviated_forecast += ' ' + ' '.join(last_part[-2:])
-                                else:
-                                    abbreviated_forecast = ' '.join(first_part)
-                            else:
-                                abbreviated_forecast = ' '.join(first_part)
-                        else:
-                            # Filter out transitional words and take first meaningful words
-                            meaningful_words = [w for w in words if w.lower() not in transitions]
-                            if len(meaningful_words) > 3:
-                                abbreviated_forecast = ' '.join(meaningful_words[:3])
-                            else:
-                                abbreviated_forecast = ' '.join(meaningful_words)
-
-                    period_emoji = self.get_weather_emoji(period_short)
-                    if period_high_low:
-                        period_str = f" | {period_name}: {period_emoji}{abbreviated_forecast} {period_high_low}"
-                    else:
-                        period_str = f" | {period_name}: {period_emoji}{abbreviated_forecast} {period_temp}°"
-
-                    # Add wind info if space allows (using display width)
-                    # Be more aggressive about adding wind when current is a night period
-                    wind_threshold = 115 if (is_current_tonight or is_current_night) else 120
-                    if period_wind_speed and period_wind_direction:
-                        test_str = weather + period_str
-                        if self._count_display_width(test_str) < wind_threshold:
-                            wind_match = re.search(r'(\d+)', period_wind_speed)
-                            if wind_match:
-                                wind_num = wind_match.group(1)
-                                wind_dir = self.abbreviate_wind_direction(period_wind_direction)
-                                if wind_dir:
-                                    wind_info = f" {wind_dir}{wind_num}"
-                                    if self._count_display_width(test_str + wind_info) <= max_length:
-                                        period_str += wind_info
-
-                    # Add additional details (humidity, dew point, visibility, etc.)
-                    # But only if current period isn't too long - prioritize current period details
-                    current_weather_len = self._count_display_width(weather)
-                    # Only add details to additional periods if current period is under max_length - 20 chars
-                    # This ensures we prioritize current period details first
-                    if current_weather_len < max_length - 20:
-                        max_chars = max_length - 2 if (is_current_tonight or is_current_night) else max_length
-                        period_str = self._add_period_details(period_str, period_detailed, current_weather_len, max_chars)
-
-                    # Only add if we have space (using display width, prioritize current period)
-                    # Be more aggressive about adding tomorrow_period when current is Tonight and we have space
-                    max_chars = max_length - 2 if (is_current_tonight or is_current_night) else max_length
-                    # If current is Tonight and we have plenty of space, be more lenient with the length check
-                    if is_current_tonight or is_current_night:
-                        # Allow adding tomorrow_period if we're under max_length - 10 chars (more lenient)
-                        if current_weather_len < max_length - 10 and self._count_display_width(weather + period_str) <= max_chars:
-                            weather += period_str
-                    else:
-                        # For non-night periods, use the stricter check
-                        if current_weather_len < max_length - 20 and self._count_display_width(weather + period_str) <= max_chars:
-                            weather += period_str
-
-            return weather, weather_json
-
-        except Exception as e:
-            self.logger.error(f"Error fetching NOAA weather: {e}")
-            return self.ERROR_FETCHING_DATA, None
+    @staticmethod
+    def _abbreviate_noaa_forecast(period_short: str) -> str:
+        """Shorten a long short-forecast ("A then B and C") to its main conditions."""
+        return NoaaProvider._abbreviate_noaa_forecast(period_short)
 
     def get_noaa_hourly_weather(self, lat: float, lon: float) -> tuple:
         """Get hourly weather forecast from NOAA
@@ -1468,56 +2109,10 @@ class WxCommand(BaseCommand):
         Returns:
             Tuple of (hourly_periods_list, points_data)
         """
-        try:
-            # Round coordinates to 4 decimal places to avoid API redirects
-            lat_rounded = round(lat, 4)
-            lon_rounded = round(lon, 4)
-
-            # Get weather data from NOAA
-            weather_api = f"https://api.weather.gov/points/{lat_rounded},{lon_rounded}"
-
-            # Get the forecast URL (with retry logic)
-            try:
-                weather_data = self.noaa_session.get(weather_api, timeout=self.url_timeout)
-                if not weather_data.ok:
-                    self.logger.warning(f"Error fetching weather data from NOAA: HTTP {weather_data.status_code}")
-                    return self.ERROR_FETCHING_DATA, None
-            except (requests.exceptions.Timeout, requests.exceptions.ConnectionError) as e:
-                self.logger.warning(f"Timeout/connection error fetching weather data from NOAA: {e}")
-                return self.ERROR_FETCHING_DATA, None
-
-            weather_json = weather_data.json()
-            hourly_forecast_url = weather_json['properties'].get('forecastHourly')
-
-            if not hourly_forecast_url:
-                self.logger.warning("Hourly forecast not available for this location")
-                return self.ERROR_FETCHING_DATA, None
-
-            # Get the hourly forecast (with retry logic)
-            try:
-                hourly_data = self.noaa_session.get(hourly_forecast_url, timeout=self.url_timeout)
-                if not hourly_data.ok:
-                    self.logger.warning(f"Error fetching hourly forecast from NOAA: HTTP {hourly_data.status_code}")
-                    return self.ERROR_FETCHING_DATA, None
-            except (requests.exceptions.Timeout, requests.exceptions.ConnectionError) as e:
-                self.logger.warning(f"Timeout/connection error fetching hourly forecast from NOAA: {e}")
-                return self.ERROR_FETCHING_DATA, None
-
-            hourly_json = hourly_data.json()
-            hourly_periods = hourly_json['properties']['periods']
-
-            if not hourly_periods:
-                self.logger.warning("No hourly periods returned from NOAA")
-                return self.ERROR_FETCHING_DATA, None
-
-            return hourly_periods, weather_json
-
-        except Exception as e:
-            self.logger.error(f"Error fetching NOAA hourly weather: {e}")
-            return self.ERROR_FETCHING_DATA, None
+        return self._noaa.get_noaa_hourly_weather(lat, lon)
 
     def format_hourly_forecast(self, hourly_periods: list, max_length: int = 130) -> str:
-        """Format hourly forecast to fit as many hours as possible in max_length chars
+        """Format hourly forecast to fit as many hours as possible in max_length bytes
 
         Args:
             hourly_periods: List of hourly forecast periods from NOAA
@@ -1526,372 +2121,100 @@ class WxCommand(BaseCommand):
         Returns:
             Formatted string with one hour per line
         """
-        try:
-            if not hourly_periods:
-                return self.translate('commands.wx.hourly_not_available')
+        return self._noaa.format_hourly_forecast(hourly_periods, max_length)
 
-            lines = []
+    @staticmethod
+    def _parse_noaa_start_time(start_time_str: str) -> datetime:
+        """Parse a NOAA ISO ``startTime``; a trailing ``Z`` means UTC."""
+        return NoaaProvider._parse_noaa_start_time(start_time_str)
 
-            # Filter to only future hours
-            now = datetime.now()
-            future_periods = []
-            for period in hourly_periods:
-                start_time_str = period.get('startTime', '')
-                if start_time_str:
-                    try:
-                        # Parse ISO format with timezone
-                        if 'Z' in start_time_str:
-                            start_time = datetime.fromisoformat(start_time_str.replace('Z', '+00:00'))
-                        else:
-                            start_time = datetime.fromisoformat(start_time_str)
+    def _future_hourly_periods(self, hourly_periods: list) -> list:
+        """Periods starting after now; unparseable or missing times are kept.
 
-                        # Convert to local timezone if needed
-                        if start_time.tzinfo:
-                            # Make naive for comparison
-                            start_time = start_time.replace(tzinfo=None)
+        NOAA times carry the location's UTC offset, so they are compared as
+        absolute times. Dropping the offset compared the location's wall clock
+        with the bot's, which kept past hours or dropped future ones whenever
+        the two were in different time zones.
+        """
+        return self._noaa._future_hourly_periods(hourly_periods)
 
-                        if start_time > now:
-                            future_periods.append(period)
-                    except (ValueError, TypeError):
-                        # If parsing fails, include it anyway
-                        future_periods.append(period)
-                else:
-                    # If no startTime, include it
-                    future_periods.append(period)
+    def _hourly_line(self, period: dict) -> str:
+        """One hour as "10AM: 🌦️ 26% Chance Light Rain 49° SSW5"."""
+        return self._noaa._hourly_line(period)
 
-            if not future_periods:
-                return "No future hourly periods available"
+    @staticmethod
+    def _period_date(period: dict):
+        """The local calendar date a NOAA period starts on, from its startTime, or None.
 
-            # Format each hour
-            for period in future_periods:
-                start_time_str = period.get('startTime', '')
-                temp = period.get('temperature', '')
-                period.get('temperatureUnit', 'F')
-                short_forecast = period.get('shortForecast', '')
-                wind_speed = period.get('windSpeed', '')
-                wind_direction = period.get('windDirection', '')
-                precip_prob = period.get('probabilityOfPrecipitation', {}).get('value')
+        NOAA writes startTime in the location's own offset ("2026-10-01T18:00:00-07:00"),
+        so its date part is the local date there, whatever the bot's clock says.
+        """
+        return NoaaProvider._period_date(period)
 
-                # Format time (e.g., "2PM", "10AM")
-                time_str = ""
-                if start_time_str:
-                    try:
-                        # Parse ISO format - handle timezone
-                        if 'Z' in start_time_str:
-                            dt = datetime.fromisoformat(start_time_str.replace('Z', '+00:00'))
-                        elif '+' in start_time_str or start_time_str.count('-') > 2:
-                            # Has timezone info
-                            dt = datetime.fromisoformat(start_time_str)
-                        else:
-                            # No timezone, parse as naive
-                            dt = datetime.fromisoformat(start_time_str)
+    def _forecast_today(self, forecast: list):
+        """Today's date at the forecast's location, or the bot's date when no period has an offset.
 
-                        # Extract hour (assume it's already in local time or close enough)
-                        hour = dt.hour
+        The location's "now" is the current instant in the UTC offset NOAA writes on
+        its period times. The first period's own date is not enough: at 1 AM the
+        first period can still be the night that started yesterday evening.
+        """
+        return self._noaa._forecast_today(forecast)
 
-                        # Format as 12-hour time
-                        if hour == 0:
-                            time_str = "12AM"
-                        elif hour < 12:
-                            time_str = f"{hour}AM"
-                        elif hour == 12:
-                            time_str = "12PM"
-                        else:
-                            time_str = f"{hour-12}PM"
-                    except (ValueError, TypeError):
-                        time_str = ""
+    def _period_dates(self, forecast: list) -> list:
+        """Each period's local date: its startTime date, or inferred from its neighbors when it has none.
 
-                # Build hour line: "10AM: 🌦️ 26% Chance Light Rain 49° SS5"
-                emoji = self.get_weather_emoji(short_forecast)
+        NOAA periods alternate day and night in order, so an undated period is the
+        same date as a preceding daytime period when it is a night, else the day after.
+        """
+        return self._noaa._period_dates(forecast)
 
-                # Abbreviate forecast if too long
-                forecast_short = short_forecast
-                if len(forecast_short) > 18:
-                    # Take first 2-3 words
-                    words = forecast_short.split()
-                    forecast_short = ' '.join(words[:3]) if len(words) > 3 else forecast_short[:18]
-
-                # Build the line - format: "10AM: 🌦️ 26% Chance Light Rain 49° SS5"
-                line_parts = []
-                if time_str:
-                    line_parts.append(f"{time_str}:")
-
-                # Add emoji
-                line_parts.append(emoji)
-
-                # Add precip probability if > 0% (before forecast text)
-                if precip_prob is not None and precip_prob > 0:
-                    line_parts.append(f"{precip_prob}%")
-
-                # Add forecast text
-                line_parts.append(forecast_short)
-
-                # Add temperature
-                if temp:
-                    line_parts.append(f"{temp}°")
-
-                # Add wind if available (use compact format)
-                if wind_speed and wind_direction:
-                    wind_match = re.search(r'(\d+)', wind_speed)
-                    if wind_match:
-                        wind_num = wind_match.group(1)
-                        # Get direction abbreviation (first 1-2 chars)
-                        wind_dir_abbrev = wind_direction[:2] if len(wind_direction) >= 2 else wind_direction
-                        # Remove any spaces and make uppercase
-                        wind_dir_abbrev = wind_dir_abbrev.replace(' ', '').upper()
-                        line_parts.append(f"{wind_dir_abbrev}{wind_num}")
-
-                line = " ".join(line_parts)
-
-                # Check if adding this line would exceed limit
-                test_lines = lines + [line]
-                test_message = "\n".join(test_lines)
-                test_length = self._count_display_width(test_message)
-
-                if test_length <= max_length:
-                    lines.append(line)
-                else:
-                    # This line would exceed limit, stop here
-                    break
-
-            if not lines:
-                return "Hourly forecast not available"
-
-            return "\n".join(lines)
-
-        except Exception as e:
-            self.logger.error(f"Error formatting hourly forecast: {e}")
-            return f"Error formatting hourly forecast: {str(e)}"
+    def _find_tomorrow_periods(self, forecast: list) -> list:
+        """Tomorrow's NOAA periods: those dated the day after today at the location;
+        without dates, those named "Tomorrow", else named for tomorrow's weekday, else the
+        (up to two) periods after today's.
+        """
+        return self._noaa._find_tomorrow_periods(forecast)
 
     def format_tomorrow_forecast(self, forecast: list, max_length: int = 130) -> str:
         """Format a detailed forecast for tomorrow"""
-        try:
-            # Find tomorrow's periods
-            # NOAA may use "Tomorrow", "Tomorrow Night" or day names like "Tuesday", "Tuesday Night"
-            tomorrow_periods = []
-            tomorrow_day_name = (datetime.now() + timedelta(days=1)).strftime('%A')
+        return self._noaa.format_tomorrow_forecast(forecast, max_length)
 
-            # First, try to find periods with "tomorrow" in the name
-            for period in forecast:
-                period_name = period.get('name', '').lower()
-                if 'tomorrow' in period_name:
-                    tomorrow_periods.append(period)
+    def _fit_tomorrow_parts(self, parts: list[tuple[str, str]], max_length: int) -> str:
+        """Join tomorrow's periods within *max_length* UTF-8 bytes.
 
-            # If not found, look for tomorrow's day name (e.g., "Tuesday", "Tuesday Night")
-            if not tomorrow_periods:
-                for period in forecast:
-                    period_name = period.get('name', '')
-                    period_name_lower = period_name.lower()
-                    # Check if it contains tomorrow's day name
-                    if tomorrow_day_name.lower() in period_name_lower:
-                        # Make sure it's not today
-                        today_day_name = datetime.now().strftime('%A')
-                        if today_day_name.lower() not in period_name_lower:
-                            tomorrow_periods.append(period)
-
-            # If still not found, find periods after "Tonight" (skip current day periods)
-            # This handles cases where NOAA uses generic day names
-            if not tomorrow_periods:
-                found_tonight = False
-                current_day_periods = 0
-                for period in forecast:
-                    period_name = period.get('name', '').lower()
-                    # Count current day periods (Today, This Afternoon, Tonight, This Evening)
-                    if any(word in period_name for word in ['today', 'this afternoon', 'this evening', 'tonight']):
-                        current_day_periods += 1
-                        found_tonight = True
-                        continue
-                    if found_tonight:
-                        # This should be tomorrow's period
-                        tomorrow_periods.append(period)
-                        # Stop after collecting tomorrow's day and night periods (usually 2)
-                        if len(tomorrow_periods) >= 2:
-                            break
-
-            if not tomorrow_periods:
-                return self.translate('commands.wx.tomorrow_not_available')
-
-            # Build detailed forecast for tomorrow
-            parts = []
-            for period in tomorrow_periods:
-                period_name = self._noaa_period_display_name(period)
-                temp = period.get('temperature', '')
-                temp_unit = period.get('temperatureUnit', 'F')
-                short_forecast = period.get('shortForecast', '')
-                detailed_forecast = period.get('detailedForecast', '')
-                wind_speed = period.get('windSpeed', '')
-                wind_direction = period.get('windDirection', '')
-
-                if not temp or not short_forecast:
-                    continue
-
-                # Create period string
-                emoji = self.get_weather_emoji(short_forecast)
-                period_str = f"{period_name}: {emoji}{short_forecast} {temp}°{temp_unit}"
-
-                # Add wind info
-                if wind_speed and wind_direction:
-                    wind_match = re.search(r'(\d+)', wind_speed)
-                    if wind_match:
-                        wind_num = wind_match.group(1)
-                        wind_dir = self.abbreviate_wind_direction(wind_direction)
-                        if wind_dir:
-                            period_str += f" {wind_dir}{wind_num}"
-
-                # Try to extract high/low
-                high_low = self.extract_high_low(
-                    detailed_forecast, self._noaa_period_temp_symbol(period)
-                )
-                if high_low and '°' not in period_str.split()[-1]:  # Avoid duplicate temp
-                    period_str = period_str.replace(f" {temp}°{temp_unit}", f" {high_low}")
-
-                parts.append(period_str)
-
-            if not parts:
-                return self.translate('commands.wx.tomorrow_not_available')
-
-            return " | ".join(parts)
-
-        except Exception as e:
-            self.logger.error(f"Error formatting tomorrow forecast: {e}")
-            return self.translate('commands.wx.tomorrow_error')
+        Each part is (with wind, without wind). The later periods' wind goes
+        first, then the first period's, then the later periods themselves. When
+        even the first period alone does not fit, it is sent anyway (the send
+        path splits it) rather than leaving the reply empty.
+        """
+        return self._noaa._fit_tomorrow_parts(parts, max_length)
 
     def format_multiday_forecast(self, forecast: list, num_days: int = 7, max_length: int = 130) -> str:
         """Format a less detailed multi-day forecast summary"""
-        try:
-            # Group periods by day
-            days = {}
-            for period in forecast:
-                period_name = period.get('name', '')
-                period_name_lower = period_name.lower()
+        return self._noaa.format_multiday_forecast(forecast, num_days, max_length)
 
-                # Skip if it's a time period (Tonight, This Afternoon, etc.) unless it's the only period for that day
-                # We want to focus on daily summaries
-                if any(word in period_name_lower for word in ['tonight', 'afternoon', 'morning', 'evening']):
-                    # Only include if it's a named day (Monday, Tuesday, etc.)
-                    day_name = None
-                    for day in ['monday', 'tuesday', 'wednesday', 'thursday', 'friday', 'saturday', 'sunday']:
-                        if day in period_name_lower:
-                            day_name = day.capitalize()
-                            break
+    def _multiday_lines_by_date(self, forecast: list, num_days: int) -> list[str]:
+        """One line per local date after today at the location, up to *num_days*.
 
-                    if not day_name:
-                        continue
-                else:
-                    # Extract day name
-                    day_name = None
-                    for day in ['monday', 'tuesday', 'wednesday', 'thursday', 'friday', 'saturday', 'sunday']:
-                        if day in period_name_lower:
-                            day_name = day.capitalize()
-                            break
+        Grouping by startTime date (instead of weekday name against the bot's
+        clock) keeps holiday-named periods ("Christmas Day") and does not depend
+        on the bot sharing the location's time zone. A daytime period wins over
+        that date's night period.
+        """
+        return self._noaa._multiday_lines_by_date(forecast, num_days)
 
-                    if not day_name:
-                        # Try to extract from "Tomorrow", "Today", etc.
-                        if 'tomorrow' in period_name_lower:
-                            tomorrow = datetime.now() + timedelta(days=1)
-                            day_name = tomorrow.strftime('%A')
-                        elif 'today' in period_name_lower:
-                            day_name = datetime.now().strftime('%A')
-                        else:
-                            continue
+    def _day_abbrev(self, weekday: int) -> str:
+        """The multi-day label for a weekday (0 = Monday), translated (English "M", "Th", "Sa")."""
+        return self._noaa._day_abbrev(weekday)
 
-                # Get temperature (prefer high/low if available)
-                temp = period.get('temperature', '')
-                detailed_forecast = period.get('detailedForecast', '')
-                high_low = self.extract_high_low(
-                    detailed_forecast, self._noaa_period_temp_symbol(period)
-                )
+    @staticmethod
+    def _multiday_day_name(period_name_lower: str) -> str | None:
+        """The weekday a NOAA period belongs to, or None to skip it.
 
-                if high_low:
-                    temp_str = high_low
-                elif temp:
-                    temp_str = f"{temp}°"
-                else:
-                    continue
-
-                # Get short forecast
-                short_forecast = period.get('shortForecast', '')
-                if not short_forecast:
-                    continue
-
-                # Store the best period for each day (prefer day periods over night)
-                if day_name not in days:
-                    days[day_name] = {
-                        'temp': temp_str,
-                        'forecast': short_forecast,
-                        'is_day': 'night' not in period_name_lower and 'tonight' not in period_name_lower
-                    }
-                else:
-                    # Prefer day periods, but update if we have better temp info
-                    if 'night' not in period_name_lower and 'tonight' not in period_name_lower:
-                        days[day_name] = {
-                            'temp': temp_str,
-                            'forecast': short_forecast,
-                            'is_day': True
-                        }
-                    elif not days[day_name]['is_day']:
-                        # Update night period if we don't have a day period
-                        days[day_name]['temp'] = temp_str
-                        days[day_name]['forecast'] = short_forecast
-
-            if not days:
-                return self.translate('commands.wx.multiday_not_available', num_days=num_days)
-
-            # Format as compact summary
-            parts = []
-            day_order = ['Monday', 'Tuesday', 'Wednesday', 'Thursday', 'Friday', 'Saturday', 'Sunday']
-
-            # Get today's day name to start ordering
-            today = datetime.now().strftime('%A')
-
-            # Reorder days starting from today
-            if today in day_order:
-                start_idx = day_order.index(today)
-                ordered_days = day_order[start_idx:] + day_order[:start_idx]
-            else:
-                ordered_days = day_order
-
-            # Limit to requested number of days
-            # Map day names to 1-2 letter abbreviations
-            day_abbrev_map = {
-                'Monday': 'M',
-                'Tuesday': 'T',
-                'Wednesday': 'W',
-                'Thursday': 'Th',
-                'Friday': 'F',
-                'Saturday': 'Sa',
-                'Sunday': 'Su'
-            }
-
-            # Collect days up to num_days, starting from tomorrow (skip today)
-            days_collected = 0
-            for day in ordered_days[1:]:  # Skip today, start from tomorrow
-                if days_collected >= num_days:
-                    break
-                if day in days:
-                    day_data = days[day]
-                    day_abbrev = day_abbrev_map.get(day, day[:2])  # Use 2-letter abbrev
-                    emoji = self.get_weather_emoji(day_data['forecast'])
-                    # Abbreviate forecast text
-                    forecast_short = self.abbreviate_noaa(day_data['forecast'])
-                    # Further shorten if needed to fit on one line (but be less aggressive)
-                    if len(forecast_short) > 25:
-                        forecast_short = forecast_short[:22] + "..."
-
-                    parts.append(f"{day_abbrev}: {emoji}{forecast_short} {day_data['temp']}")
-                    days_collected += 1
-
-            if not parts:
-                return self.translate('commands.wx.multiday_not_available', num_days=num_days)
-
-            # Join with newlines instead of pipes
-            result = "\n".join(parts)
-
-            return result
-
-        except Exception as e:
-            self.logger.error(f"Error formatting {num_days}-day forecast: {e}")
-            return self.translate('commands.wx.multiday_error', num_days=num_days)
+        Part-of-day periods (Tonight, This Afternoon) count only when they name a
+        weekday; otherwise Today and Tomorrow map to the current and next weekday.
+        """
+        return NoaaProvider._multiday_day_name(period_name_lower)
 
     def _add_period_details(self, period_str: str, detailed_forecast: str, current_weather_length: int, max_length: int = 130, observation_data: dict = None) -> str:
         """Add additional details (humidity, dew point, visibility, etc.) to a period string
@@ -1906,151 +2229,7 @@ class WxCommand(BaseCommand):
         Returns:
             Updated period string with additional details if space allows
         """
-        result = period_str
-        current_weather_length + self._count_display_width(result)
-
-        # Extract additional details - prefer observation data if available (more accurate)
-        if observation_data:
-            humidity = observation_data.get('humidity')
-            dew_point = observation_data.get('dew_point')
-            visibility = observation_data.get('visibility')
-            wind_gusts = observation_data.get('wind_gusts')
-            pressure = observation_data.get('pressure')
-        else:
-            humidity = None
-            dew_point = None
-            visibility = None
-            wind_gusts = None
-            pressure = None
-
-        # Fall back to parsing from detailed forecast if observation data not available
-        if not humidity:
-            humidity = self.extract_humidity(detailed_forecast)
-        if not dew_point:
-            dew_point = self.extract_dew_point(detailed_forecast)
-        if not visibility:
-            visibility = self.extract_visibility(detailed_forecast)
-        if not wind_gusts:
-            wind_gusts = self.extract_wind_gusts(detailed_forecast)
-        if not pressure:
-            pressure = self.extract_pressure(detailed_forecast)
-
-        # Always try to get precip_prob from detailed forecast (not in observation data)
-        precip_prob = self.extract_precip_probability(detailed_forecast)
-
-        # Add humidity if available and space allows
-        # Try to add all available details, only skip if they would exceed max_length
-        if humidity:
-            humidity_str = f" {humidity}%RH"
-            if self._count_display_width(result + humidity_str) + current_weather_length <= max_length:
-                result += humidity_str
-                current_weather_length + self._count_display_width(result)
-
-        # Add dew point if available and space allows
-        if dew_point:
-            dew_str = f" 💧{dew_point}°"
-            if self._count_display_width(result + dew_str) + current_weather_length <= max_length:
-                result += dew_str
-                current_weather_length + self._count_display_width(result)
-
-        # Add visibility if available and space allows
-        if visibility:
-            vis_str = f" 👁️{visibility}mi"
-            if self._count_display_width(result + vis_str) + current_weather_length <= max_length:
-                result += vis_str
-                current_weather_length + self._count_display_width(result)
-
-        # Add precipitation probability if available and space allows
-        if precip_prob:
-            precip_str = f" 🌦️{precip_prob}%"
-            if self._count_display_width(result + precip_str) + current_weather_length <= max_length:
-                result += precip_str
-                current_weather_length + self._count_display_width(result)
-
-        # Add wind gusts if available and space allows
-        if wind_gusts:
-            gust_str = f" 💨{wind_gusts}"
-            if self._count_display_width(result + gust_str) + current_weather_length <= max_length:
-                result += gust_str
-                current_weather_length + self._count_display_width(result)
-
-        # Add pressure if available and space allows
-        if pressure:
-            pressure_str = f" 📊{pressure}hPa"
-            if self._count_display_width(result + pressure_str) + current_weather_length <= max_length:
-                result += pressure_str
-
-        return result
-
-    def _count_display_width(self, text: str) -> int:
-        """Count UTF-8 byte length of text. Matches RF packet byte limit from get_max_message_length()."""
-        return len(text.encode('utf-8'))
-
-    async def _send_multiday_forecast(self, message: MeshMessage, forecast_text: str):
-        """Send multi-day forecast response, splitting into multiple messages if needed"""
-        # Get max message length dynamically
-        max_length = self.get_max_message_length(message)
-
-        lines = forecast_text.split('\n')
-
-        # Remove empty lines
-        lines = [line.strip() for line in lines if line.strip()]
-
-        if not lines:
-            return
-
-        # If single line and under max_length chars, send as-is
-        if self._count_display_width(forecast_text) <= max_length:
-            await self.send_response(message, forecast_text)
-            return
-
-        # Multi-line message - try to fit as many days as possible in one message
-        # Only split when necessary (message would exceed max_length chars)
-        current_message = ""
-        message_count = 0
-
-        for i, line in enumerate(lines):
-            if not line:
-                continue
-
-            # Check if adding this line would exceed max_length characters (using display width)
-            test_message = current_message + "\n" + line if current_message else line
-
-            # Only split if message would exceed max_length chars (using display width)
-            if self._count_display_width(test_message) > max_length:
-                # Send current message and start new one
-                if current_message:
-                    # Per-user rate limit applies only to first message (trigger); skip for continuations
-                    await self.send_response(
-                        message, current_message,
-                        skip_user_rate_limit=(message_count > 0)
-                    )
-                    message_count += 1
-                    # Wait between messages (same as other commands)
-                    if i < len(lines):
-                        await asyncio.sleep(2.0)
-
-                    current_message = line
-                else:
-                    # Single line is too long, send it anyway (will be truncated by bot)
-                    await self.send_response(
-                        message, line,
-                        skip_user_rate_limit=(message_count > 0)
-                    )
-                    message_count += 1
-                    if i < len(lines) - 1:
-                        await asyncio.sleep(2.0)
-                    current_message = ""
-            else:
-                # Add line to current message (fits within max_length chars)
-                if current_message:
-                    current_message += "\n" + line
-                else:
-                    current_message = line
-
-        # Send the last message if there's content (continuation; skip per-user rate limit)
-        if current_message:
-            await self.send_response(message, current_message, skip_user_rate_limit=True)
+        return self._noaa._add_period_details(period_str, detailed_forecast, current_weather_length, max_length, observation_data)
 
     def get_weather_alerts_noaa(self, lat: float, lon: float, return_full_data: bool = False) -> tuple:
         """Get weather alerts from NOAA with full metadata extraction and prioritization
@@ -2064,392 +2243,7 @@ class WxCommand(BaseCommand):
             If return_full_data=False: (full_first_alert_text, abbreviated_first_alert_text, alert_count)
             If return_full_data=True: (list of alert dicts, alert_count)
         """
-        try:
-            if getattr(self, "_nws_alerts_available", None) is False:
-                return self.ERROR_FETCHING_DATA
-
-            # Round coordinates to 4 decimal places to avoid API redirects
-            lat_rounded = round(lat, 4)
-            lon_rounded = round(lon, 4)
-
-            alert_url = f"https://api.weather.gov/alerts/active.atom?point={lat_rounded},{lon_rounded}"
-
-            try:
-                alert_data = self.noaa_session.get(alert_url, timeout=self.url_timeout)
-                if not alert_data.ok:
-                    if nws_http_means_no_coverage(alert_data.status_code):
-                        self._nws_alerts_available = False
-                        self.logger.warning(
-                            "NWS weather alerts unavailable (HTTP %s); NOAA alerts are US-only — "
-                            "skipping future alert requests",
-                            alert_data.status_code,
-                        )
-                    else:
-                        self.logger.warning(
-                            f"Error fetching weather alerts from NOAA: HTTP {alert_data.status_code}"
-                        )
-                    return self.ERROR_FETCHING_DATA
-            except (requests.exceptions.Timeout, requests.exceptions.ConnectionError) as e:
-                self.logger.warning(f"Timeout/connection error fetching weather alerts from NOAA: {e}")
-                return self.ERROR_FETCHING_DATA
-
-            self._nws_alerts_available = True
-
-            alerts = []  # Store structured alert data
-            alertxml = xml.dom.minidom.parseString(alert_data.text)
-
-            for entry in alertxml.getElementsByTagName("entry"):
-                try:
-                    # Extract title
-                    title_elem = entry.getElementsByTagName("title")
-                    title = title_elem[0].childNodes[0].nodeValue if title_elem and title_elem[0].childNodes else ""
-
-                    # Extract summary/content for additional context (especially useful for Special Statements)
-                    summary = ""
-                    summary_elem = entry.getElementsByTagName("summary")
-                    if summary_elem and summary_elem[0].childNodes:
-                        summary = summary_elem[0].childNodes[0].nodeValue if summary_elem[0].childNodes[0].nodeValue else ""
-                    # Also check for content element
-                    if not summary:
-                        content_elem = entry.getElementsByTagName("content")
-                        if content_elem and content_elem[0].childNodes:
-                            summary = content_elem[0].childNodes[0].nodeValue if content_elem[0].childNodes[0].nodeValue else ""
-
-                    # Extract NWS headline parameter (very useful for Special Statements)
-                    # Try both with and without namespace prefix
-                    nws_headline = ""
-                    # Try cap:parameter first
-                    params = entry.getElementsByTagName("cap:parameter")
-                    if not params:
-                        # Try without namespace prefix
-                        params = entry.getElementsByTagName("parameter")
-
-                    for param in params:
-                        value_name_elem = param.getElementsByTagName("valueName")
-                        value_elem = param.getElementsByTagName("value")
-                        if value_name_elem and value_elem and value_name_elem[0].childNodes and value_elem[0].childNodes:
-                            value_name = value_name_elem[0].childNodes[0].nodeValue if value_name_elem[0].childNodes[0].nodeValue else ""
-                            if value_name == "NWSheadline":
-                                nws_headline = value_elem[0].childNodes[0].nodeValue if value_elem[0].childNodes[0].nodeValue else ""
-                                break
-
-                    # Extract CAP (Common Alerting Protocol) metadata
-                    # These are in the cap namespace, so we need to search by tag name
-                    event = ""
-                    severity = "Unknown"
-                    urgency = "Unknown"
-                    certainty = "Unknown"
-                    effective = ""
-                    expires = ""
-                    area_desc = ""
-                    office = ""
-
-                    # Parse title to extract key info (fallback if CAP data not available)
-                    # Title format: "High Wind Warning issued December 16 at 3:12PM PST until December 17 at 6:00AM PST by NWS Seattle WA"
-                    title_lower = title.lower()
-
-                    # Extract event type from title
-                    if "warning" in title_lower:
-                        event_type = "Warning"
-                        # Extract event name (e.g., "High Wind Warning" -> "High Wind")
-                        event_match = re.search(r'^([^W]+?)\s+Warning', title, re.IGNORECASE)
-                        if event_match:
-                            event = event_match.group(1).strip()
-                    elif "watch" in title_lower:
-                        event_type = "Watch"
-                        event_match = re.search(r'^([^W]+?)\s+Watch', title, re.IGNORECASE)
-                        if event_match:
-                            event = event_match.group(1).strip()
-                    elif "advisory" in title_lower:
-                        event_type = "Advisory"
-                        event_match = re.search(r'^([^A]+?)\s+Advisory', title, re.IGNORECASE)
-                        if event_match:
-                            event = event_match.group(1).strip()
-                    elif "statement" in title_lower:
-                        event_type = "Statement"
-                        # For statements, try to extract more descriptive info
-                        # Pattern: "Special Weather Statement" or "Hydrologic Statement" etc.
-                        event_match = re.search(r'^([^S]+?)\s+Statement', title, re.IGNORECASE)
-                        event = event_match.group(1).strip() if event_match else "Special"
-
-                        # For Special Statements, try to extract meaningful description from NWS headline or summary
-                        if event.lower() in ["special", "special weather"]:
-                            # First, try NWS headline (most concise and descriptive)
-                            if nws_headline:
-                                headline_lower = nws_headline.lower()
-
-                                # Extract the PRIMARY topic - look for the main subject/action
-                                # Strategy: Find the most important noun/topic, prioritizing specific threats
-                                # Order matters - check more specific threats first
-
-                                # Very specific threats (highest priority)
-                                if any(phrase in headline_lower for phrase in ['debris flow', 'mudslide']):
-                                    event = "Debris Flow"
-                                elif 'landslide' in headline_lower:
-                                    # Check if there's a more specific context
-                                    if 'burn' in headline_lower or 'burned area' in headline_lower:
-                                        event = "Landslide (Burn)"
-                                    else:
-                                        event = "Landslide"
-                                # Weather phenomena
-                                elif any(phrase in headline_lower for phrase in ['flash flood', 'river flood']) or 'flood' in headline_lower or 'flooding' in headline_lower:
-                                    event = "Flood"
-                                elif any(phrase in headline_lower for phrase in ['high wind', 'strong wind', 'damaging wind']) or 'wind' in headline_lower or 'gust' in headline_lower:
-                                    event = "Wind"
-                                elif any(phrase in headline_lower for phrase in ['heavy rain', 'excessive rain']):
-                                    event = "Heavy Rain"
-                                elif 'rain' in headline_lower or 'rainfall' in headline_lower or 'precipitation' in headline_lower:
-                                    # If rain is mentioned with another threat, prioritize the other threat
-                                    # But if rain is the main topic, use it
-                                    if not any(word in headline_lower for word in ['landslide', 'flood', 'wind', 'snow']):
-                                        event = "Rainfall"
-                                    # Otherwise, the other threat was already caught above
-                                elif any(phrase in headline_lower for phrase in ['heavy snow', 'blizzard', 'winter storm']) or 'snow' in headline_lower or 'winter' in headline_lower:
-                                    event = "Snow"
-                                elif any(phrase in headline_lower for phrase in ['dense fog', 'low visibility']):
-                                    event = "Fog"
-                                elif 'fog' in headline_lower or 'visibility' in headline_lower:
-                                    event = "Visibility"
-                                elif any(phrase in headline_lower for phrase in ['extreme heat', 'excessive heat']):
-                                    event = "Heat"
-                                elif 'heat' in headline_lower or 'temperature' in headline_lower:
-                                    event = "Temperature"
-                                elif any(phrase in headline_lower for phrase in ['storm surge', 'coastal flood']) or 'marine' in headline_lower or 'coastal' in headline_lower:
-                                    event = "Marine"
-                                else:
-                                    # Try to extract first meaningful word/phrase from headline
-                                    # Remove common words and extract key terms
-                                    headline_words = headline_lower.split()
-                                    # Skip common words
-                                    skip_words = {'the', 'a', 'an', 'and', 'or', 'but', 'in', 'on', 'at', 'to', 'for', 'of', 'with', 'by', 'will', 'lead', 'increased', 'threat', 'remains', 'effect', 'until', 'during', 'last', 'week', 'including', 'today'}
-                                    meaningful_words = [w for w in headline_words if w not in skip_words and len(w) > 3]
-                                    if meaningful_words:
-                                        # Take first meaningful word, capitalize it
-                                        event = meaningful_words[0].capitalize()
-
-                            # If still generic, try summary
-                            if event.lower() in ["special", "special weather"] and summary:
-                                summary_lower = summary.lower()
-                                # Look for key phrases in summary that indicate statement type
-                                if any(word in summary_lower for word in ['landslide', 'debris flow', 'mudslide']):
-                                    event = "Landslide"
-                                elif any(word in summary_lower for word in ['hydrologic', 'river', 'flood', 'stream']):
-                                    event = "Hydrologic"
-                                elif any(word in summary_lower for word in ['marine', 'coastal', 'beach', 'surf']):
-                                    event = "Marine"
-                                elif any(word in summary_lower for word in ['avalanche', 'snow', 'mountain']):
-                                    event = "Avalanche"
-                                elif any(word in summary_lower for word in ['air quality', 'smoke', 'pollution']):
-                                    event = "Air Quality"
-                                elif any(word in summary_lower for word in ['wind', 'gust']):
-                                    event = "Wind"
-                                elif any(word in summary_lower for word in ['rain', 'precipitation', 'shower', 'rainfall']):
-                                    event = "Rainfall"
-                                elif any(word in summary_lower for word in ['temperature', 'heat', 'cold', 'freeze']):
-                                    event = "Temperature"
-                                elif any(word in summary_lower for word in ['visibility', 'fog', 'haze']):
-                                    event = "Visibility"
-
-                            # If still generic, check if title has "Weather" in it
-                            if event.lower() in ["special", "special weather"]:
-                                event = "Weather" if "weather" in title_lower else "Special"
-                    else:
-                        event_type = "Unknown"
-                        event = title.split()[0] if title else ""
-
-                    # Extract times from title
-                    # Pattern: "issued December 16 at 3:12PM PST until December 17 at 6:00AM PST"
-                    issued_match = re.search(r'issued\s+([^u]+?)\s+until\s+(.+?)\s+by', title, re.IGNORECASE)
-                    if issued_match:
-                        effective = issued_match.group(1).strip()
-                        expires = issued_match.group(2).strip()
-                    else:
-                        # Try alternative patterns
-                        until_match = re.search(r'until\s+(.+?)\s+by', title, re.IGNORECASE)
-                        if until_match:
-                            expires = until_match.group(1).strip()
-
-                    # Extract office from title
-                    # Pattern: "by NWS Seattle WA"
-                    office_match = re.search(r'by\s+(.+?)$', title, re.IGNORECASE)
-                    if office_match:
-                        office = office_match.group(1).strip()
-
-                    # Try to extract CAP elements if available (they may be in different namespaces)
-                    # Look for cap:event, cap:severity, etc. in the XML
-                    # CAP elements might be in namespace like "cap:event" or just "event" in a cap namespace
-                    def get_node_value(node):
-                        """Extract text value from XML node"""
-                        if not node or not node.childNodes:
-                            return ""
-                        # Get all text nodes
-                        text_parts = []
-                        for child in node.childNodes:
-                            if child.nodeType == child.TEXT_NODE or hasattr(child, 'nodeValue') and child.nodeValue:
-                                text_parts.append(child.nodeValue)
-                        return " ".join(text_parts).strip()
-
-                    # Search for CAP elements by tag name (handles namespaces)
-                    for child in entry.childNodes:
-                        if hasattr(child, 'tagName'):
-                            tag_name = child.tagName
-                            tag_lower = tag_name.lower()
-
-                            # Handle both "cap:event" and "event" formats
-                            if ('event' in tag_lower or tag_name.endswith(':event')) and not event:
-                                event_val = get_node_value(child)
-                                if event_val:
-                                    event = event_val
-                            elif 'severity' in tag_lower or tag_name.endswith(':severity'):
-                                severity_val = get_node_value(child)
-                                if severity_val:
-                                    severity = severity_val
-                            elif 'urgency' in tag_lower or tag_name.endswith(':urgency'):
-                                urgency_val = get_node_value(child)
-                                if urgency_val:
-                                    urgency = urgency_val
-                            elif 'certainty' in tag_lower or tag_name.endswith(':certainty'):
-                                certainty_val = get_node_value(child)
-                                if certainty_val:
-                                    certainty = certainty_val
-                            elif 'effective' in tag_lower or tag_name.endswith(':effective'):
-                                effective_val = get_node_value(child)
-                                if effective_val:
-                                    effective = effective_val
-                            elif 'expires' in tag_lower or tag_name.endswith(':expires'):
-                                expires_val = get_node_value(child)
-                                if expires_val:
-                                    expires = expires_val
-                            elif ('areadesc' in tag_lower or 'area' in tag_lower or
-                                  tag_name.endswith(':areadesc') or tag_name.endswith(':area')):
-                                area_val = get_node_value(child)
-                                if area_val:
-                                    area_desc = area_val
-
-                    # Also try searching by namespace-aware methods
-                    # Some XML parsers handle namespaces differently
-                    try:
-                        # Try to get elements by local name (ignoring namespace prefix)
-                        for node in entry.getElementsByTagName("*"):
-                            if hasattr(node, 'localName'):
-                                local_name = node.localName.lower()
-                                node_val = get_node_value(node)
-                                if node_val:
-                                    if local_name == 'event' and not event:
-                                        event = node_val
-                                    elif local_name == 'severity' and severity == "Unknown":
-                                        severity = node_val
-                                    elif local_name == 'urgency' and urgency == "Unknown":
-                                        urgency = node_val
-                                    elif local_name == 'certainty' and certainty == "Unknown":
-                                        certainty = node_val
-                                    elif local_name == 'effective' and not effective:
-                                        effective = node_val
-                                    elif local_name == 'expires' and not expires:
-                                        expires = node_val
-                                    elif local_name in ['areadesc', 'area'] and not area_desc:
-                                        area_desc = node_val
-                    except:
-                        pass  # Namespace-aware methods may not be available
-
-                    # Infer severity from event type if not found
-                    if severity == "Unknown":
-                        if any(word in event.lower() for word in ['extreme', 'tornado', 'hurricane', 'blizzard']):
-                            severity = "Extreme"
-                        elif any(word in event.lower() for word in ['severe', 'warning']):
-                            severity = "Severe"
-                        elif any(word in event.lower() for word in ['advisory', 'moderate']):
-                            severity = "Moderate"
-                        else:
-                            severity = "Minor"
-
-                    # Infer urgency from event type if not found
-                    if urgency == "Unknown":
-                        if event_type == "Warning":
-                            urgency = "Immediate"
-                        elif event_type == "Watch":
-                            urgency = "Expected"
-                        else:
-                            urgency = "Future"
-
-                    # Calculate expiration time for prioritization
-                    if expires:
-                        try:
-                            # Try to parse expiration time
-                            # Format might be "December 17 at 6:00AM PST" or ISO format
-                            if 'at' in expires.lower():
-                                # Parse "December 17 at 6:00AM PST"
-                                from datetime import datetime
-                                datetime.now()
-                                # Extract date and time parts
-                                date_match = re.search(r'(\w+\s+\d+)', expires)
-                                time_match = re.search(r'(\d+):?(\d+)?(AM|PM)', expires, re.IGNORECASE)
-                                if date_match and time_match:
-                                    # For simplicity, assume it's within next 7 days
-                                    pass  # Default estimate
-                        except:
-                            pass
-
-                    alert_dict = {
-                        'title': title,
-                        'summary': summary,  # Store summary for potential use in formatting
-                        'nws_headline': nws_headline,  # Store NWS headline for Special Statements
-                        'event': event,
-                        'event_type': event_type,
-                        'severity': severity,
-                        'urgency': urgency,
-                        'certainty': certainty,
-                        'effective': effective,
-                        'expires': expires,
-                        'area_desc': area_desc,
-                        'office': office
-                    }
-
-                    alerts.append(alert_dict)
-
-                except Exception as e:
-                    self.logger.warning(f"Error parsing alert entry: {e}")
-                    # Fallback: just use title
-                    if title:
-                        alerts.append({
-                            'title': title,
-                            'summary': '',
-                            'nws_headline': '',
-                            'event': title.split()[0] if title else "",
-                            'event_type': 'Unknown',
-                            'severity': 'Unknown',
-                            'urgency': 'Unknown',
-                            'certainty': 'Unknown',
-                            'effective': '',
-                            'expires': '',
-                            'area_desc': '',
-                            'office': ''
-                        })
-
-            if not alerts:
-                return self.NO_ALERTS
-
-            # Post-process alerts to differentiate duplicate Special Statements
-            # If multiple statements have the same event, add distinguishing details
-            alerts = self._differentiate_duplicate_statements(alerts)
-
-            # Prioritize alerts using hybrid scoring
-            alerts = self._prioritize_alerts(alerts)
-
-            if return_full_data:
-                return alerts, len(alerts)
-
-            # Format for compact display (backward compatibility)
-            # Return first alert formatted, plus count
-            first_alert = alerts[0]
-            full_first_alert_text = self._format_alert_compact(first_alert, include_details=True)
-            abbreviated_first_alert_text = self._format_alert_compact(first_alert, include_details=False)
-
-            return full_first_alert_text, abbreviated_first_alert_text, len(alerts)
-
-        except Exception as e:
-            self.logger.error(f"Error fetching NOAA weather alerts: {e}")
-            return self.ERROR_FETCHING_DATA
+        return self._nws.get_weather_alerts_noaa(lat, lon, return_full_data)
 
     async def _get_weather_alerts_noaa_async(
         self, lat: float, lon: float, return_full_data: bool = False
@@ -2471,89 +2265,7 @@ class WxCommand(BaseCommand):
         Returns:
             List of alerts with differentiated event names for duplicate statements
         """
-        # Group alerts by event type and event name
-        statement_groups = {}
-        for alert in alerts:
-            if alert.get('event_type') == 'Statement':
-                event = alert.get('event', 'Special')
-                if event not in statement_groups:
-                    statement_groups[event] = []
-                statement_groups[event].append(alert)
-
-        # For each group with multiple statements, differentiate them
-        for event, group in statement_groups.items():
-            if len(group) > 1:
-                # Multiple statements with same event - need to differentiate
-                for i, alert in enumerate(group):
-                    nws_headline = alert.get('nws_headline', '')
-                    summary = alert.get('summary', '')
-                    effective = alert.get('effective', '')
-                    alert.get('expires', '')
-
-                    # Try to extract unique distinguishing details
-                    distinguishing_detail = ""
-
-                    # Strategy 1: Extract unique keywords from headline that aren't in other headlines
-                    if nws_headline:
-                        headline_lower = nws_headline.lower()
-                        # Look for unique time references
-                        if 'today' in headline_lower or 'now' in headline_lower:
-                            distinguishing_detail = " (Today)"
-                        elif 'week' in headline_lower or 'past week' in headline_lower:
-                            distinguishing_detail = " (Week)"
-                        elif 'continues' in headline_lower or 'remains' in headline_lower:
-                            distinguishing_detail = " (Ongoing)"
-
-                        # Look for unique severity/impact words
-                        if not distinguishing_detail:
-                            if 'increased' in headline_lower or 'increasing' in headline_lower:
-                                distinguishing_detail = " (Increased)"
-                            elif 'new' in headline_lower:
-                                distinguishing_detail = " (New)"
-                            elif 'update' in headline_lower:
-                                distinguishing_detail = " (Update)"
-
-                    # Strategy 2: Use timing to differentiate (morning vs afternoon vs evening)
-                    if not distinguishing_detail and effective:
-                        try:
-                            from datetime import datetime
-                            # Try to parse effective time
-                            if 'T' in effective:
-                                dt = datetime.fromisoformat(effective.replace('Z', '+00:00'))
-                                hour = dt.hour
-                                if 5 <= hour < 12:
-                                    distinguishing_detail = " (AM)"
-                                elif 12 <= hour < 17:
-                                    distinguishing_detail = " (PM)"
-                                elif 17 <= hour < 21:
-                                    distinguishing_detail = " (Eve)"
-                                else:
-                                    distinguishing_detail = " (Night)"
-                        except:
-                            pass
-
-                    # Strategy 3: Extract unique topic from summary if headline didn't help
-                    if not distinguishing_detail and summary:
-                        summary_lower = summary.lower()
-                        # Look for secondary topics that might be unique
-                        # Check for specific locations, conditions, or impacts
-                        if 'burn' in summary_lower or 'burned area' in summary_lower:
-                            distinguishing_detail = " (Burn)"
-                        elif 'coastal' in summary_lower:
-                            distinguishing_detail = " (Coastal)"
-                        elif 'urban' in summary_lower:
-                            distinguishing_detail = " (Urban)"
-                        elif 'mountain' in summary_lower or 'cascade' in summary_lower:
-                            distinguishing_detail = " (Mtn)"
-
-                    # Strategy 4: Use index as last resort (but make it subtle)
-                    if not distinguishing_detail:
-                        distinguishing_detail = f" ({i+1})"
-
-                    # Update the event name with distinguishing detail
-                    alert['event'] = event + distinguishing_detail
-
-        return alerts
+        return self._nws._differentiate_duplicate_statements(alerts)
 
     def _prioritize_alerts(self, alerts: list) -> list:
         """Prioritize alerts using hybrid scoring system
@@ -2566,186 +2278,22 @@ class WxCommand(BaseCommand):
 
         Returns sorted list (highest priority first)
         """
-        def calculate_score(alert):
-            score = 0
-
-            # Severity score
-            severity_scores = {
-                'Extreme': 100,
-                'Severe': 75,
-                'Moderate': 50,
-                'Minor': 25,
-                'Unknown': 0
-            }
-            score += severity_scores.get(alert.get('severity', 'Unknown'), 0)
-
-            # Urgency score
-            urgency_scores = {
-                'Immediate': 50,
-                'Expected': 30,
-                'Future': 10,
-                'Past': 0,
-                'Unknown': 0
-            }
-            score += urgency_scores.get(alert.get('urgency', 'Unknown'), 0)
-
-            # Event type score
-            event_type_scores = {
-                'Warning': 40,
-                'Watch': 30,
-                'Advisory': 20,
-                'Statement': 10,
-                'Unknown': 0
-            }
-            score += event_type_scores.get(alert.get('event_type', 'Unknown'), 0)
-
-            # Time urgency (estimate hours until expiration)
-            expires = alert.get('expires', '')
-            expires_hours = 999  # Default to far future
-            if expires:
-                try:
-                    # Try to parse expiration time
-                    if 'at' in expires.lower():
-                        # Rough estimate: if it says "6:00AM" assume it's today or tomorrow
-                        time_match = re.search(r'(\d+):?(\d+)?(AM|PM)', expires, re.IGNORECASE)
-                        if time_match:
-                            # For simplicity, assume alerts expire within 48 hours
-                            expires_hours = 24  # Default estimate
-                except:
-                    pass
-
-            # Time score: sooner expiration = higher priority
-            # Subtract hours (sooner = higher score)
-            score += max(0, 50 - expires_hours)
-
-            return score
-
-        # Sort by score (descending), then by event type, then by title
-        sorted_alerts = sorted(alerts, key=lambda a: (
-            -calculate_score(a),  # Negative for descending
-            {'Warning': 0, 'Watch': 1, 'Advisory': 2, 'Statement': 3, 'Unknown': 4}.get(a.get('event_type', 'Unknown'), 4),
-            a.get('title', '')
-        ))
-
-        return sorted_alerts
+        return self._nws._prioritize_alerts(alerts)
 
     def _format_alert_compact(self, alert: dict, include_details: bool = True) -> str:
         """Format a single alert compactly
+
+        Shares its formatting with the proactive WeatherService broadcasts via
+        ``modules.alert_format``, so both localize from one code path.
 
         Args:
             alert: Alert dict with event, event_type, severity, expires, office, etc.
             include_details: If True, include expiration time and office
 
         Returns:
-            Formatted alert string
+            Formatted alert string, e.g. "🟠High Wind Warn til 6AM by NWS SEA"
         """
-        event = alert.get('event', '')
-        event_type = alert.get('event_type', '')
-        severity = alert.get('severity', 'Unknown')
-        expires = alert.get('expires', '')
-        office = alert.get('office', '')
-
-        # Get severity emoji
-        severity_emoji = {
-            'Extreme': '🔴',
-            'Severe': '🟠',
-            'Moderate': '🟡',
-            'Minor': '⚪',
-            'Unknown': '⚪'
-        }.get(severity, '⚪')
-
-        # Get event type emoji/indicator
-        {
-            'Warning': '⚠️',
-            'Watch': '👁️',
-            'Advisory': 'ℹ️',
-            'Statement': '📢'
-        }.get(event_type, '')
-
-        # Format event type abbreviation
-        event_type_abbrev = {
-            'Warning': 'Warn',
-            'Watch': 'Watch',
-            'Advisory': 'Adv',
-            'Statement': 'Stmt'
-        }.get(event_type, event_type)
-
-        # Build compact alert string
-        if include_details:
-            # Full format: "🟠High Wind Warn til 6AM by NWS SEA"
-            # Start with emoji directly concatenated to text (no space)
-            result = severity_emoji
-
-            # Add event and type
-            if event:
-                # Check if event already contains the event type to avoid duplication
-                event_lower = event.lower()
-                event_type_lower = event_type.lower()
-                if event_type_lower in event_lower:
-                    # Event already contains type (e.g., "High Wind Warning"), just use event
-                    event_short = event
-                    if len(event) > 15:
-                        # Take first words
-                        words = event.split()
-                        event_short = ' '.join(words[:2]) if len(words) > 2 else event[:15]
-                    result += event_short
-                else:
-                    # Event doesn't contain type, add it
-                    event_short = event
-                    if len(event) > 15:
-                        # Take first words
-                        words = event.split()
-                        event_short = ' '.join(words[:2]) if len(words) > 2 else event[:15]
-                    result += f"{event_short} {event_type_abbrev}"
-            else:
-                result += event_type_abbrev
-
-            # Add expiration time if available
-            if expires:
-                expires_compact = self.compact_time(expires)
-                # Extract just the time part
-                # "Dec 17 1AM" -> "til 1AM" (prefer just time for compactness)
-                # Check if it's in compact format with month name (from ISO parsing)
-                if any(month in expires_compact for month in ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"]):
-                    # Has date, extract just time part for compactness
-                    time_match = re.search(r'(\d+)(AM|PM)', expires_compact, re.IGNORECASE)
-                    if time_match:
-                        hour = time_match.group(1)
-                        am_pm = time_match.group(2)
-                        expires_short = f" til {hour}{am_pm}"
-                    else:
-                        # Fallback: use compact version but limit length
-                        expires_short = f" til {expires_compact[:15]}"
-                else:
-                    # Try to extract time pattern from other formats
-                    time_match = re.search(r'(\d+):?(\d+)?(AM|PM)', expires_compact, re.IGNORECASE)
-                    if time_match:
-                        hour = time_match.group(1)
-                        am_pm = time_match.group(3)
-                        expires_short = f" til {hour}{am_pm}"
-                    else:
-                        # If no time pattern found, use compact version (truncated)
-                        expires_short = f" til {expires_compact[:15]}"
-                result += expires_short
-
-            # Add office if available (abbreviate city name)
-            if office:
-                # Extract city from office (e.g., "NWS Seattle WA" -> "NWS SEA")
-                office_parts = office.split()
-                if len(office_parts) >= 2:
-                    # Assume format: "NWS Seattle WA" or "NWS Seattle"
-                    office_org = office_parts[0]  # "NWS"
-                    city = office_parts[1] if len(office_parts) > 1 else ""
-                    city_abbrev = self.abbreviate_city_name(city)
-                    office_short = f" by {office_org} {city_abbrev}"
-                else:
-                    office_short = f" by {office[:10]}"  # Truncate
-                result += office_short
-
-            return result
-        else:
-            # Abbreviated format: just event type and severity
-            return f"{severity_emoji}{event} {event_type_abbrev}" if event else f"{severity_emoji}{event_type_abbrev}"
+        return self._nws._format_alert_compact(alert, include_details)
 
     def _format_alerts_compact_summary(self, alerts: list, alert_count: int, max_length: int = 130) -> str:
         """Format multiple alerts with prioritized first alert and summary of others
@@ -2758,113 +2306,11 @@ class WxCommand(BaseCommand):
         Returns:
             Compact formatted string: "4 alerts: 🟠High Wind Warn til 6AM | +3: 🌊Flood Watch, ❄️Freeze Adv, 🌫️Dense Fog Adv"
         """
-        if not alerts:
-            return f"{alert_count} alerts"
-
-        # Format first (highest priority) alert with details
-        first_alert = alerts[0]
-        first_alert_text = self._format_alert_compact(first_alert, include_details=True)
-
-        # If only one alert, return it
-        if alert_count == 1:
-            return f"{alert_count} alert: {first_alert_text}"
-
-        # Build summary of remaining alerts
-        remaining_alerts = alerts[1:]
-        remaining_count = len(remaining_alerts)
-
-        # Format remaining alerts as event types only
-        remaining_parts = []
-        for alert in remaining_alerts[:5]:  # Limit to 5 to avoid overflow
-            event = alert.get('event', '')
-            event_type = alert.get('event_type', '')
-
-            # Get event type abbreviation
-            event_type_abbrev = {
-                'Warning': 'Warn',
-                'Watch': 'Watch',
-                'Advisory': 'Adv',
-                'Statement': 'Stmt'
-            }.get(event_type, event_type)
-
-            # Get emoji for event type
-            event_emoji = self._get_event_emoji(event, event_type)
-
-            # Build compact event string
-            if event:
-                # Abbreviate long event names
-                event_short = event
-                if len(event) > 12:
-                    words = event.split()
-                    if len(words) > 1:
-                        event_short = words[0]  # Just first word
-                    else:
-                        event_short = event[:12]
-                remaining_parts.append(f"{event_emoji}{event_short} {event_type_abbrev}")
-            else:
-                remaining_parts.append(f"{event_emoji}{event_type_abbrev}")
-
-        # Build summary
-        if remaining_count > 5:
-            remaining_summary = f"+{remaining_count}: {', '.join(remaining_parts[:5])}..."
-        else:
-            remaining_summary = f"+{remaining_count}: {', '.join(remaining_parts)}"
-
-        # Combine: first alert + summary
-        result = f"{alert_count} alerts: {first_alert_text} | {remaining_summary}"
-
-        # Check if it fits in max_length chars, truncate if needed
-        if self._count_display_width(result) > max_length:
-            # Try shorter first alert
-            first_alert_text_short = self._format_alert_compact(first_alert, include_details=False)
-            result = f"{alert_count} alerts: {first_alert_text_short} | {remaining_summary}"
-
-            # If still too long, truncate remaining summary
-            if self._count_display_width(result) > max_length:
-                max_remaining = 3
-                while max_remaining > 0 and self._count_display_width(result) > max_length:
-                    if remaining_count > max_remaining:
-                        remaining_summary = f"+{remaining_count}: {', '.join(remaining_parts[:max_remaining])}..."
-                    else:
-                        remaining_summary = f"+{remaining_count}: {', '.join(remaining_parts[:max_remaining])}"
-                    result = f"{alert_count} alerts: {first_alert_text_short} | {remaining_summary}"
-                    max_remaining -= 1
-
-        return result
+        return self._nws._format_alerts_compact_summary(alerts, alert_count, max_length)
 
     def _get_event_emoji(self, event: str, event_type: str) -> str:
         """Get emoji for event type"""
-        event_lower = event.lower() if event else ""
-
-        # Weather event emojis
-        if any(word in event_lower for word in ['flood', 'flooding']):
-            return '🌊'
-        elif any(word in event_lower for word in ['wind', 'gale']):
-            return '💨'
-        elif any(word in event_lower for word in ['snow', 'winter', 'blizzard']):
-            return '❄️'
-        elif any(word in event_lower for word in ['fog', 'smoke', 'haze']):
-            return '🌫️'
-        elif any(word in event_lower for word in ['heat', 'excessive heat']):
-            return '🌡️'
-        elif any(word in event_lower for word in ['freeze', 'frost']):
-            return '🧊'
-        elif any(word in event_lower for word in ['thunderstorm', 'tornado']):
-            return '⛈️'
-        elif any(word in event_lower for word in ['fire', 'red flag']):
-            return '🔥'
-        elif any(word in event_lower for word in ['hurricane', 'tropical']):
-            return '🌀'
-        elif any(word in event_lower for word in ['tsunami']):
-            return '🌊'
-        else:
-            # Default by event type
-            return {
-                'Warning': '⚠️',
-                'Watch': '👁️',
-                'Advisory': 'ℹ️',
-                'Statement': '📢'
-            }.get(event_type, '⚠️')
+        return self._nws._get_event_emoji(event, event_type)
 
     def _format_alert_full(self, alert: dict, index: int = None) -> str:
         """Format a single alert with full details for multi-message display
@@ -2876,660 +2322,72 @@ class WxCommand(BaseCommand):
         Returns:
             Formatted alert string with start/stop times
         """
-        event = alert.get('event', '')
-        event_type = alert.get('event_type', '')
-        severity = alert.get('severity', 'Unknown')
-        effective = alert.get('effective', '')
-        expires = alert.get('expires', '')
-        office = alert.get('office', '')
+        return self._nws._format_alert_full(alert, index)
 
-        # Get severity emoji
-        severity_emoji = {
-            'Extreme': '🔴',
-            'Severe': '🟠',
-            'Moderate': '🟡',
-            'Minor': '⚪',
-            'Unknown': '⚪'
-        }.get(severity, '⚪')
+    async def _send_full_alert_list(self, message: MeshMessage, lat: float, lon: float) -> bool:
+        """Send full list of alerts with details, splitting across multiple messages if needed.
 
-        # Format event type
-        event_type_abbrev = {
-            'Warning': 'Warn',
-            'Watch': 'Watch',
-            'Advisory': 'Adv',
-            'Statement': 'Stmt'
-        }.get(event_type, event_type)
-
-        # Build parts
-        parts = []
-
-        # Add index if provided
-        if index is not None:
-            parts.append(f"{index}.")
-
-        # Add severity emoji and event
-        if event:
-            # Check if event already contains the event type to avoid duplication
-            event_lower = event.lower()
-            event_type_lower = event_type.lower()
-            if event_type_lower in event_lower:
-                # Event already contains type (e.g., "High Wind Warning"), just use event
-                parts.append(f"{severity_emoji}{event}")
-            else:
-                # Event doesn't contain type, add it
-                parts.append(f"{severity_emoji}{event} {event_type_abbrev}")
-        else:
-            parts.append(f"{severity_emoji}{event_type_abbrev}")
-
-        # Add times
-        time_parts = []
-        if effective:
-            effective_compact = self.compact_time(effective)
-            # Extract just the essential time info
-            # Try pattern: "December 16 at 3:12PM" or "Dec 16 3:12PM"
-            time_match = re.search(r'(\w+\s+\d+)\s+(?:at\s+)?(\d+):?(\d+)?(AM|PM)', effective_compact, re.IGNORECASE)
-            if time_match:
-                date_part = time_match.group(1)
-                hour = time_match.group(2)
-                am_pm = time_match.group(4)
-                time_parts.append(f"from {date_part} {hour}{am_pm}")
-            else:
-                # Fallback: just use compacted version, truncate if needed
-                effective_short = effective_compact[:25]
-                time_parts.append(f"from {effective_short}")
-
-        if expires:
-            expires_compact = self.compact_time(expires)
-            # Extract time part
-            # Try pattern: "December 17 at 6:00AM" or "Dec 17 6AM"
-            time_match = re.search(r'(\w+\s+\d+)\s+(?:at\s+)?(\d+):?(\d+)?(AM|PM)', expires_compact, re.IGNORECASE)
-            if time_match:
-                date_part = time_match.group(1)
-                hour = time_match.group(2)
-                am_pm = time_match.group(4)
-                time_parts.append(f"til {date_part} {hour}{am_pm}")
-            else:
-                # Fallback: just use compacted version, truncate if needed
-                expires_short = expires_compact[:25]
-                time_parts.append(f"til {expires_short}")
-
-        if time_parts:
-            parts.append(" ".join(time_parts))
-
-        # Add office (abbreviated)
-        if office:
-            office_parts = office.split()
-            if len(office_parts) >= 2:
-                office_org = office_parts[0]
-                city = office_parts[1]
-                city_abbrev = self.abbreviate_city_name(city)
-                parts.append(f"by {office_org} {city_abbrev}")
-            else:
-                parts.append(f"by {office[:15]}")
-
-        return " ".join(parts)
-
-    async def _send_full_alert_list(self, message: MeshMessage, lat: float, lon: float):
-        """Send full list of alerts with details, splitting across multiple messages if needed"""
-        # Get full alert data
-        alerts_result = await self._get_weather_alerts_noaa_async(
-            lat, lon, return_full_data=True
-        )
-        if alerts_result == self.ERROR_FETCHING_DATA:
-            await self.send_response(message, self.translate('commands.wx.error_fetching'))
-            return
-        elif alerts_result == self.NO_ALERTS:
-            await self.send_response(message, "No weather alerts")
-            return
-
-        alerts, alert_count = alerts_result
-
-        if not alerts:
-            await self.send_response(message, "No weather alerts")
-            return
-
-        # Format each alert with full details
-        alert_lines = []
-        for i, alert in enumerate(alerts, 1):
-            alert_line = self._format_alert_full(alert, index=i)
-            alert_lines.append(alert_line)
-
-        # Send alerts, splitting into multiple messages if needed
-        rate_limit = self.bot.config.getfloat('Bot', 'bot_tx_rate_limit_seconds', fallback=1.0)
-        sleep_time = max(rate_limit + 1.0, 2.0)
-
-        # Get max message length dynamically
-        max_length = self.get_max_message_length(message)
-
-        # Group alerts into messages that fit within max_length chars
-        current_message = f"{alert_count} alerts:"
-        messages = []
-
-        for line in alert_lines:
-            # Check if adding this line would exceed limit
-            test_message = current_message + "\n" + line if current_message else line
-            if self._count_display_width(test_message) > max_length:
-                # Current message is full, start new one
-                if current_message:
-                    messages.append(current_message)
-                current_message = line
-            else:
-                # Add to current message
-                if current_message:
-                    current_message += "\n" + line
-                else:
-                    current_message = line
-
-        # Add last message
-        if current_message:
-            messages.append(current_message)
-
-        # Send all messages (per-user rate limit applies only to first; skip for continuations)
-        for i, msg in enumerate(messages):
-            await self.send_response(message, msg, skip_user_rate_limit=(i > 0))
-            if i < len(messages) - 1:
-                await asyncio.sleep(sleep_time)
-
-    def abbreviate_alert_title(self, title: str) -> str:
-        """Abbreviate alert title for brevity"""
-        # Common alert type abbreviations
-        replacements = {
-            "warning": "Warn",
-            "watch": "Watch",
-            "advisory": "Adv",
-            "statement": "Stmt",
-            "severe thunderstorm": "SvrT-Storm",
-            "tornado": "Tornado",
-            "flash flood": "FlashFlood",
-            "flood": "Flood",
-            "winter storm": "WinterStorm",
-            "blizzard": "Blizzard",
-            "ice storm": "IceStorm",
-            "freeze": "Freeze",
-            "frost": "Frost",
-            "heat": "Heat",
-            "excessive heat": "ExHeat",
-            "extreme heat": "ExtHeat",
-            "wind": "Wind",
-            "high wind": "HighWind",
-            "wind advisory": "WindAdv",
-            "fire weather": "FireWx",
-            "red flag": "RedFlag",
-            "dense fog": "DenseFog",
-            "issued": "iss",
-            "until": "til",
-            "effective": "eff",
-            "expires": "exp",
-            "dense smoke": "DenseSmoke",
-            "air quality": "AirQuality",
-            "coastal flood": "CoastalFlood",
-            "lakeshore flood": "LakeshoreFlood",
-            "rip current": "RipCurrent",
-            "high surf": "HighSurf",
-            "hurricane": "Hurricane",
-            "tropical storm": "TropStorm",
-            "tropical depression": "TropDep",
-            "storm surge": "StormSurge",
-            "tsunami": "Tsunami",
-            "earthquake": "Earthquake",
-            "volcano": "Volcano",
-            "avalanche": "Avalanche",
-            "landslide": "Landslide",
-            "debris flow": "DebrisFlow",
-            "dust storm": "DustStorm",
-            "sandstorm": "Sandstorm",
-            "blowing dust": "BlwDust",
-            "blowing sand": "BlwSand"
-        }
-
-        result = title
-        for key, value in replacements.items():
-            # Case insensitive replace
-            result = result.replace(key, value).replace(key.capitalize(), value).replace(key.upper(), value)
-
-        # Limit to reasonable length
-        if len(result) > 30:
-            result = result[:27] + "..."
-
-        return result
+        Returns whether every message was sent; a refused first message ends the list.
+        """
+        provider = self.alerts_provider if self.alerts_provider is not None else self._nws
+        return await provider.send_full_list(message, lat, lon)
 
     def abbreviate_city_name(self, city: str) -> str:
         """Abbreviate city names for compact display (e.g., Seattle -> SEA)"""
-        if not city:
-            return city
-
-        # Common city abbreviations
-        city_abbrevs = {
-            "Seattle": "SEA",
-            "Portland": "PDX",
-            "San Francisco": "SF",
-            "Los Angeles": "LA",
-            "New York": "NYC",
-            "Chicago": "CHI",
-            "Houston": "HOU",
-            "Phoenix": "PHX",
-            "Philadelphia": "PHL",
-            "San Antonio": "SAT",
-            "San Diego": "SAN",
-            "Dallas": "DAL",
-            "San Jose": "SJC",
-            "Austin": "AUS",
-            "Jacksonville": "JAX",
-            "Columbus": "CMH",
-            "Fort Worth": "FTW",
-            "Charlotte": "CLT",
-            "Denver": "DEN",
-            "Washington": "DC",
-            "Boston": "BOS",
-            "El Paso": "ELP",
-            "Detroit": "DTW",
-            "Nashville": "BNA",
-            "Oklahoma City": "OKC",
-            "Las Vegas": "LAS",
-            "Memphis": "MEM",
-            "Louisville": "SDF",
-            "Baltimore": "BWI",
-            "Milwaukee": "MKE",
-            "Albuquerque": "ABQ",
-            "Tucson": "TUS",
-            "Fresno": "FAT",
-            "Sacramento": "SAC",
-            "Kansas City": "KC",
-            "Mesa": "MSC",
-            "Atlanta": "ATL",
-            "Omaha": "OMA",
-            "Colorado Springs": "COS",
-            "Raleigh": "RDU",
-            "Virginia Beach": "ORF",
-            "Miami": "MIA",
-            "Oakland": "OAK",
-            "Minneapolis": "MSP",
-            "Tulsa": "TUL",
-            "Cleveland": "CLE",
-            "Wichita": "ICT",
-            "Arlington": "ARL",
-            "Tampa": "TPA",
-            "New Orleans": "MSY",
-            "Honolulu": "HNL",
-            "Anchorage": "ANC",
-            "Bellingham": "BLI",
-            "Everett": "EVE",
-            "Spokane": "GEG",
-            "Tacoma": "TAC",
-            "Yakima": "YKM",
-            "Olympia": "OLM",
-            "Vancouver": "YVR",
-            "Victoria": "YYJ"
-        }
-
-        # Check for exact match first
-        if city in city_abbrevs:
-            return city_abbrevs[city]
-
-        # Check for partial matches (e.g., "Seattle WA" -> "SEA")
-        for full_name, abbrev in city_abbrevs.items():
-            if full_name in city:
-                return abbrev
-
-        # If no match, try to create abbreviation from first letters of words
-        words = city.split()
-        if len(words) > 1:
-            # Take first letter of each word, up to 3-4 letters
-            abbrev = ''.join([w[0].upper() for w in words[:3]])
-            if len(abbrev) <= 4:
-                return abbrev
-
-        # Fallback: return first 3-4 uppercase letters
-        return city[:4].upper() if len(city) >= 4 else city.upper()
+        return alert_format.abbreviate_city_name(city)
 
     def compact_time(self, time_str: str) -> str:
         """Compact time format: '6:00AM' -> '6AM', 'December 16 at 3:12PM' -> 'Dec 16 3:12PM'
         Also handles ISO format: '2025-12-17T01:00:00-08:00' -> 'Dec 17 1AM'"""
-        if not time_str:
-            return time_str
-
-        # Check if it's ISO format (contains 'T' and looks like datetime)
-        if 'T' in time_str and re.match(r'\d{4}-\d{2}-\d{2}T', time_str):
-            try:
-                from datetime import datetime
-                # Parse ISO format
-                # Handle various ISO formats: 2025-12-17T01:00:00-08:00, 2025-12-17T01:0, etc.
-                # Try to parse with timezone info first
-                try:
-                    dt = datetime.fromisoformat(time_str.replace('Z', '+00:00'))
-                except:
-                    # Try without timezone
-                    dt_str = time_str.split('T')[0] + 'T' + time_str.split('T')[1].split('-')[0].split('+')[0]
-                    dt = datetime.fromisoformat(dt_str)
-
-                # Format as "Dec 17 1AM"
-                month_abbrevs = ["Jan", "Feb", "Mar", "Apr", "May", "Jun",
-                                "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"]
-                month = month_abbrevs[dt.month - 1]
-                day = dt.day
-                hour = dt.hour
-
-                # Convert to 12-hour format
-                if hour == 0:
-                    hour_12 = 12
-                    am_pm = "AM"
-                elif hour < 12:
-                    hour_12 = hour
-                    am_pm = "AM"
-                elif hour == 12:
-                    hour_12 = 12
-                    am_pm = "PM"
-                else:
-                    hour_12 = hour - 12
-                    am_pm = "PM"
-
-                return f"{month} {day} {hour_12}{am_pm}"
-            except Exception:
-                # If parsing fails, fall through to regular processing
-                pass
-
-        # Remove leading zeros from hours: "6:00AM" -> "6AM", "10:00PM" -> "10PM"
-        time_str = re.sub(r'(\d+):00(AM|PM)', r'\1\2', time_str)
-
-        # Abbreviate month names
-        month_abbrevs = {
-            "January": "Jan", "February": "Feb", "March": "Mar", "April": "Apr",
-            "May": "May", "June": "Jun", "July": "Jul", "August": "Aug",
-            "September": "Sep", "October": "Oct", "November": "Nov", "December": "Dec"
-        }
-        for full, abbrev in month_abbrevs.items():
-            time_str = time_str.replace(full, abbrev)
-
-        # Remove "at" before time: "December 16 at 3:12PM" -> "December 16 3:12PM"
-        time_str = re.sub(r'\s+at\s+', ' ', time_str)
-
-        return time_str
+        return self._noaa.compact_time(time_str)
 
     def abbreviate_wind_direction(self, direction: str) -> str:
         """Abbreviate wind direction to emoji + 2-3 characters"""
-        if not direction:
-            return ""
+        return self._noaa.abbreviate_wind_direction(direction)
 
-        direction = direction.upper()
-        replacements = {
-            "NORTHWEST": "↖️NW",
-            "NORTHEAST": "↗️NE",
-            "SOUTHWEST": "↙️SW",
-            "SOUTHEAST": "↘️SE",
-            "NORTH": "⬆️N",
-            "EAST": "➡️E",
-            "SOUTH": "⬇️S",
-            "WEST": "⬅️W"
-        }
-
-        for full, abbrev in replacements.items():
-            if full in direction:
-                return abbrev
-
-        # If no match, return first 2 characters with generic wind emoji
-        return f"💨{direction[:2]}" if len(direction) >= 2 else f"💨{direction}"
+    def _wind_letters(self, point: str) -> str:
+        """A 16-point compass abbreviation in the reply's language ("NE" is "NO" in German), as gwx shows it."""
+        return self._noaa._wind_letters(point)
 
     def extract_humidity(self, text: str) -> str:
         """Extract humidity percentage from forecast text"""
-        if not text:
-            return ""
-
-        # Look for patterns like "humidity 45%" or "45% humidity"
-        humidity_patterns = [
-            r'humidity\s+(\d+)%',
-            r'(\d+)%\s+humidity',
-            r'relative humidity\s+(\d+)%',
-            r'(\d+)%\s+relative humidity'
-        ]
-
-        for pattern in humidity_patterns:
-            match = re.search(pattern, text.lower())
-            if match:
-                return match.group(1)
-
-        return ""
+        return self._noaa.extract_humidity(text)
 
     def extract_precip_chance(self, text: str) -> str:
         """Extract precipitation chance from forecast text"""
-        if not text:
-            return ""
-
-        # Look for patterns like "20% chance" or "chance of rain 30%"
-        precip_patterns = [
-            r'(\d+)%\s+chance',
-            r'chance\s+of\s+\w+\s+(\d+)%',
-            r'(\d+)%\s+probability',
-            r'probability\s+of\s+\w+\s+(\d+)%'
-        ]
-
-        for pattern in precip_patterns:
-            match = re.search(pattern, text.lower())
-            if match:
-                return match.group(1)
-
-        return ""
+        return self._noaa.extract_precip_chance(text)
 
     def extract_high_low(self, text: str, units_str: str = "°F") -> str:
         """Extract high/low temperatures from forecast text; format via [Weather] templates."""
-        if not text:
-            return ""
-
-        def _pair_ok(hi: int, lo: int) -> bool:
-            if units_str == "°C":
-                return -35 <= hi <= 55 and -35 <= lo <= 55 and hi > lo
-            return 20 <= hi <= 120 and 20 <= lo <= 120 and hi > lo
-
-        def _single_ok(val: int) -> bool:
-            if units_str == "°C":
-                return -35 <= val <= 55
-            return 20 <= val <= 120
-
-        pair_patterns = [
-            r'high\s+near\s+(\d+).*?low\s+around\s+(\d+)',
-            r'high\s+(\d+).*?low\s+(\d+)',
-            r'(\d+)\s+to\s+(\d+)\s+degrees',
-            r'temperature\s+(\d+)\s+to\s+(\d+)',
-            r'high\s+near\s+(\d+).*?temperatures\s+falling\s+to\s+around\s+(\d+)',
-        ]
-        for pattern in pair_patterns:
-            match = re.search(pattern, text.lower())
-            if match and len(match.groups()) == 2:
-                high, low = match.groups()
-                try:
-                    high_val = int(high)
-                    low_val = int(low)
-                    if _pair_ok(high_val, low_val):
-                        return format_temperature_high_low(
-                            self.bot.config, high_val, low_val, units_str, self.logger
-                        )
-                except ValueError:
-                    continue
-
-        low_match = re.search(r'low\s+around\s+(\d+)', text.lower())
-        if low_match:
-            try:
-                low_val = int(low_match.group(1))
-                if _single_ok(low_val):
-                    return format_temperature_high_low(
-                        self.bot.config, None, low_val, units_str, self.logger
-                    )
-            except ValueError:
-                pass
-
-        high_match = re.search(r'high\s+near\s+(\d+)', text.lower())
-        if high_match:
-            try:
-                high_val = int(high_match.group(1))
-                if _single_ok(high_val):
-                    return format_temperature_high_low(
-                        self.bot.config, high_val, None, units_str, self.logger
-                    )
-            except ValueError:
-                pass
-
-        return ""
+        return self._noaa.extract_high_low(text, units_str)
 
     def extract_uv_index(self, text: str) -> str:
         """Extract UV index from forecast text"""
-        if not text:
-            return ""
-
-        # Look for UV index patterns
-        uv_patterns = [
-            r'uv\s+index\s+(\d+)',
-            r'uv\s+(\d+)',
-            r'ultraviolet\s+index\s+(\d+)'
-        ]
-
-        for pattern in uv_patterns:
-            match = re.search(pattern, text.lower())
-            if match:
-                uv_val = match.group(1)
-                # Validate UV index (0-11+ is reasonable)
-                try:
-                    if 0 <= int(uv_val) <= 15:
-                        return uv_val
-                except ValueError:
-                    continue
-
-        return ""
+        return self._noaa.extract_uv_index(text)
 
     def extract_dew_point(self, text: str) -> str:
         """Extract dew point temperature from forecast text"""
-        if not text:
-            return ""
-
-        # Look for dew point patterns
-        dew_point_patterns = [
-            r'dew point\s+(\d+)',
-            r'dewpoint\s+(\d+)',
-            r'dew\s+point\s+(\d+)°'
-        ]
-
-        for pattern in dew_point_patterns:
-            match = re.search(pattern, text.lower())
-            if match:
-                dp_val = match.group(1)
-                # Validate dew point (reasonable range -20 to 80°F)
-                try:
-                    if -20 <= int(dp_val) <= 80:
-                        return dp_val
-                except ValueError:
-                    continue
-
-        return ""
+        return self._noaa.extract_dew_point(text)
 
     def extract_visibility(self, text: str) -> str:
         """Extract visibility from forecast text"""
-        if not text:
-            return ""
-
-        # Look for visibility patterns
-        visibility_patterns = [
-            r'visibility\s+(\d+)\s+miles',
-            r'visibility\s+(\d+)\s+mi',
-            r'(\d+)\s+mile\s+visibility',
-            r'(\d+)\s+mi\s+visibility'
-        ]
-
-        for pattern in visibility_patterns:
-            match = re.search(pattern, text.lower())
-            if match:
-                vis_val = match.group(1)
-                # Validate visibility (reasonable range 0-20 miles)
-                try:
-                    if 0 <= int(vis_val) <= 20:
-                        return vis_val
-                except ValueError:
-                    continue
-
-        return ""
+        return self._noaa.extract_visibility(text)
 
     def extract_precip_probability(self, text: str) -> str:
         """Extract precipitation probability from forecast text"""
-        if not text:
-            return ""
-
-        # Look for precipitation probability patterns
-        precip_prob_patterns = [
-            r'(\d+)%\s+chance\s+of\s+(?:rain|precipitation|showers)',
-            r'chance\s+of\s+(?:rain|precipitation|showers)\s+(\d+)%',
-            r'(\d+)%\s+probability\s+of\s+(?:rain|precipitation|showers)',
-            r'probability\s+of\s+(?:rain|precipitation|showers)\s+(\d+)%',
-            r'(\d+)%\s+chance',
-            r'chance\s+(\d+)%'
-        ]
-
-        for pattern in precip_prob_patterns:
-            match = re.search(pattern, text.lower())
-            if match:
-                prob_val = match.group(1)
-                # Validate probability (0-100%)
-                try:
-                    if 0 <= int(prob_val) <= 100:
-                        return prob_val
-                except ValueError:
-                    continue
-
-        return ""
+        return self._noaa.extract_precip_probability(text)
 
     def extract_wind_gusts(self, text: str) -> str:
         """Extract wind gusts from forecast text"""
-        if not text:
-            return ""
+        return self._noaa.extract_wind_gusts(text)
 
-        # Look for wind gust patterns
-        gust_patterns = [
-            r'gusts\s+to\s+(\d+)\s+mph',
-            r'gusts\s+up\s+to\s+(\d+)\s+mph',
-            r'wind\s+gusts\s+to\s+(\d+)\s+mph',
-            r'wind\s+gusts\s+up\s+to\s+(\d+)\s+mph',
-            r'gusts\s+(\d+)\s+mph',
-            r'wind\s+gusts\s+(\d+)\s+mph'
-        ]
-
-        for pattern in gust_patterns:
-            match = re.search(pattern, text.lower())
-            if match:
-                gust_val = match.group(1)
-                # Validate wind gust (reasonable range 10-100 mph)
-                try:
-                    if 10 <= int(gust_val) <= 100:
-                        return gust_val
-                except ValueError:
-                    continue
-
-        return ""
+    def _forecast_text_gusts(self, text: str) -> str:
+        """Gusts from the forecast text ("gusts up to 30 mph" or "48 km/h") in the configured unit."""
+        return self._noaa._forecast_text_gusts(text)
 
     def extract_pressure(self, text: str) -> str:
         """Extract barometric pressure from forecast text"""
-        if not text:
-            return ""
-
-        # Look for pressure patterns (hPa, mb, inches of mercury)
-        pressure_patterns = [
-            r'pressure\s+(\d+)\s*hpa',
-            r'pressure\s+(\d+)\s*mb',
-            r'barometric\s+pressure\s+(\d+)\s*hpa',
-            r'barometric\s+pressure\s+(\d+)\s*mb',
-            r'(\d+)\s*hpa',
-            r'(\d+)\s*mb\s+pressure'
-        ]
-
-        for pattern in pressure_patterns:
-            match = re.search(pattern, text.lower())
-            if match:
-                pressure_val = match.group(1)
-                # Validate pressure (reasonable range 600-1100 hPa/mb)
-                # Normal sea level is ~1013 hPa, but high elevation locations can be lower
-                try:
-                    pressure_int = int(pressure_val)
-                    if 600 <= pressure_int <= 1100:
-                        return pressure_val
-                except ValueError:
-                    continue
-
-        return ""
+        return self._noaa.extract_pressure(text)
 
     def get_observation_data(self, points_data: dict) -> dict:
         """Get observation station data from NOAA and return as a dict
@@ -3538,213 +2396,31 @@ class WxCommand(BaseCommand):
             Dict with keys: humidity, dew_point, visibility, wind_gusts, pressure
             Values are strings ready for display, or None if not available
         """
-        try:
-            if not points_data:
-                return {}
-
-            weather_json = points_data
-            station_url = weather_json['properties'].get('observationStations')
-            if not station_url:
-                return {}
-
-            # Get the nearest station (with retry logic)
-            # Use shorter timeout for optional observation data to avoid blocking main response
-            obs_timeout = min(self.url_timeout, 5)  # Cap at 5 seconds for optional data
-            try:
-                stations_data = self.noaa_session.get(station_url, timeout=obs_timeout)
-                if not stations_data.ok:
-                    return {}
-            except (requests.exceptions.Timeout, requests.exceptions.ConnectionError):
-                return {}
-
-            stations_json = stations_data.json()
-            if not stations_json.get('features'):
-                return {}
-
-            # Get current observations from the nearest station (with retry logic)
-            station_id = stations_json['features'][0]['properties']['stationIdentifier']
-            obs_url = f"https://api.weather.gov/stations/{station_id}/observations/latest"
-
-            try:
-                obs_data = self.noaa_session.get(obs_url, timeout=obs_timeout)
-                if not obs_data.ok:
-                    return {}
-            except (requests.exceptions.Timeout, requests.exceptions.ConnectionError):
-                return {}
-
-            obs_json = obs_data.json()
-            if not obs_json.get('properties'):
-                return {}
-
-            props = obs_json['properties']
-            obs_data_dict = {}
-
-            # Extract useful current conditions
-            # Check for None explicitly to handle cases where value exists but is None
-            humidity_val = props.get('relativeHumidity', {}).get('value')
-            if humidity_val is not None:
-                humidity = int(humidity_val)
-                obs_data_dict['humidity'] = str(humidity)
-
-            dewpoint_val = props.get('dewpoint', {}).get('value')
-            if dewpoint_val is not None:
-                dewpoint = int(dewpoint_val * 9/5 + 32)  # Convert C to F
-                obs_data_dict['dew_point'] = str(dewpoint)
-
-            visibility_val = props.get('visibility', {}).get('value')
-            if visibility_val is not None:
-                visibility = int(visibility_val * 0.000621371)  # Convert m to miles
-                if visibility > 0:
-                    obs_data_dict['visibility'] = str(visibility)
-
-            wind_gust_val = props.get('windGust', {}).get('value')
-            if wind_gust_val is not None:
-                wind_gust = int(wind_gust_val * 2.237)  # Convert m/s to mph
-                if wind_gust > 10:
-                    obs_data_dict['wind_gusts'] = str(wind_gust)
-
-            pressure_val = props.get('barometricPressure', {}).get('value')
-            if pressure_val is not None:
-                pressure = int(pressure_val / 100)  # Convert Pa to hPa
-                obs_data_dict['pressure'] = str(pressure)
-
-            return obs_data_dict
-
-        except Exception as e:
-            self.logger.debug(f"Error getting observation data: {e}")
-            return {}
-
-    def get_current_conditions(self, points_data: dict) -> str:
-        """Get additional current conditions data from NOAA using existing points data (legacy method)"""
-        obs_data = self.get_observation_data(points_data)
-        if not obs_data:
-            return ""
-
-        conditions = []
-
-        # Build conditions list in priority order
-        if 'humidity' in obs_data:
-            conditions.append(f"{obs_data['humidity']}%RH")
-
-        if 'dew_point' in obs_data:
-            conditions.append(f"💧{obs_data['dew_point']}°")
-
-        if 'visibility' in obs_data:
-            conditions.append(f"👁️{obs_data['visibility']}mi")
-
-        if 'wind_gusts' in obs_data:
-            conditions.append(f"💨{obs_data['wind_gusts']}")
-
-        if 'pressure' in obs_data:
-            conditions.append(f"📊{obs_data['pressure']}hPa")
-
-        return " ".join(conditions[:3])  # Limit to 3 conditions to avoid overflow
+        return self._noaa.get_observation_data(points_data)
 
     def get_weather_emoji(self, condition: str) -> str:
         """Get emoji for weather condition"""
-        if not condition:
-            return ""
-
-        condition_lower = condition.lower()
-
-        # Weather condition emojis
-        if any(word in condition_lower for word in ['sunny', 'clear']):
-            return "☀️"
-        elif any(word in condition_lower for word in ['heavy rain', 'heavy showers', 'excessive rain']):
-            return "🌧️"  # Cloud with rain - more rain, less sun
-        elif any(word in condition_lower for word in ['cloudy', 'overcast']):
-            return "☁️"
-        elif any(word in condition_lower for word in ['partly cloudy', 'mostly cloudy']):
-            return "⛅"
-        elif any(word in condition_lower for word in ['rain', 'showers']):
-            return "🌦️"
-        elif any(word in condition_lower for word in ['thunderstorm', 'thunderstorms']):
-            return "⛈️"
-        elif any(word in condition_lower for word in ['snow', 'snow showers']):
-            return "❄️"
-        elif any(word in condition_lower for word in ['fog', 'mist', 'haze']):
-            return "🌫️"
-        elif any(word in condition_lower for word in ['smoke']) or any(word in condition_lower for word in ['windy', 'breezy']):
-            return "💨"
-        else:
-            return "🌤️"  # Default weather emoji
+        return self._noaa.get_weather_emoji(condition)
 
     # NOAA sometimes names forecast periods after federal holidays (e.g. "Washington's Birthday")
     # instead of the weekday. Match these so we can resolve to weekday via startTime.
-    _NOAA_HOLIDAY_NAME_PATTERNS = (
-        "washington's birthday", "presidents day", "president's day",
-        "martin luther king", "mlk day", "memorial day", "labor day",
-        "independence day", "juneteenth", "columbus day", "veterans day",
-        "thanksgiving", "christmas day", "new year's day", "new year's eve",
-    )
 
     def _noaa_period_display_name(self, period: dict) -> str:
         """Return display label for a NOAA forecast period. Resolves holiday names to weekday."""
-        name = period.get('name', '') or ''
-        start_time_str = period.get('startTime')
-        name_lower = name.lower()
-        is_holiday = any(p in name_lower for p in self._NOAA_HOLIDAY_NAME_PATTERNS)
-        if is_holiday and start_time_str:
-            try:
-                # startTime is ISO 8601, e.g. 2025-02-17T08:00:00-08:00
-                dt = datetime.fromisoformat(start_time_str.replace('Z', '+00:00'))
-                # Python weekday(): Mon=0 .. Sun=6
-                weekdays = ('Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat', 'Sun')
-                day_abbrev = weekdays[dt.weekday()]
-                if 'night' in name_lower or 'overnight' in name_lower:
-                    return f"{day_abbrev} Night"
-                return day_abbrev
-            except (ValueError, TypeError):
-                pass
-        return self.abbreviate_noaa(name)
+        return self._noaa._noaa_period_display_name(period)
 
     def abbreviate_noaa(self, text: str) -> str:
         """Replace long strings with shorter ones for display"""
-        replacements = {
-            "monday": "Mon",
-            "tuesday": "Tue",
-            "wednesday": "Wed",
-            "thursday": "Thu",
-            "friday": "Fri",
-            "saturday": "Sat",
-            "sunday": "Sun",
-            "northwest": "NW",
-            "northeast": "NE",
-            "southwest": "SW",
-            "southeast": "SE",
-            "north": "N",
-            "south": "S",
-            "east": "E",
-            "west": "W",
-            "precipitation": "precip",
-            "showers": "shwrs",
-            "thunderstorms": "t-storms",
-            "thunderstorm": "t-storm",
-            "quarters": "qtrs",
-            "quarter": "qtr",
-            "january": "Jan",
-            "february": "Feb",
-            "march": "Mar",
-            "april": "Apr",
-            "may": "May",
-            "june": "Jun",
-            "july": "Jul",
-            "august": "Aug",
-            "september": "Sep",
-            "october": "Oct",
-            "november": "Nov",
-            "december": "Dec",
-            "degrees": "°",
-            "percent": "%",
-            "department": "Dept.",
-            "amounts less than a tenth of an inch possible.": "< 0.1in",
-            "temperatures": "temps.",
-            "temperature": "temp.",
-        }
+        return self._noaa.abbreviate_noaa(text)
 
-        line = text
-        for key, value in replacements.items():
-            # Case insensitive replace
-            line = line.replace(key, value).replace(key.capitalize(), value).replace(key.upper(), value)
+    async def get_weather_for_zipcode(self, zipcode: str) -> str:
+        """Get weather data for a specific zipcode (legacy method)"""
+        return await self.get_weather_for_location(zipcode, "zipcode")
 
-        return line
+    def abbreviate_alert_title(self, title: str) -> str:
+        """Abbreviate alert title for brevity"""
+        return self._nws.abbreviate_alert_title(title)
+
+    def get_current_conditions(self, points_data: dict) -> str:
+        """Get additional current conditions data from NOAA using existing points data (legacy method)"""
+        return self._noaa.get_current_conditions(points_data)

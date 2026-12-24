@@ -5,13 +5,16 @@ Handles polling feeds and sending updates to channels
 """
 
 import asyncio
-import contextlib
+import contextlib  # noqa: F401  importable from this module on dev
 import hashlib
+import heapq
 import json
 import os
 import sqlite3
 import time
+from collections import OrderedDict
 from datetime import datetime, timezone
+from itertools import islice
 from pathlib import Path
 from typing import Any, Optional
 from urllib.parse import urlparse
@@ -19,6 +22,7 @@ from urllib.parse import urlparse
 import aiohttp
 import feedparser
 
+from modules.channel_retry import PartialSend, send_with_progress
 from modules.feed_filter_eval import (
     get_nested_value,
     item_passes_filter_config,
@@ -33,15 +37,21 @@ from modules.feed_format import (
     sort_feed_items,
     truncate_to_budget,
 )
+from modules.feed_parse import (  # noqa: F401 - the DEFAULT_* names are re-exported
+    DEFAULT_MAX_FEED_RESPONSE_BYTES,
+    DEFAULT_MAX_PARSED_FEED_ITEMS,
+    api_item_fields,
+    feed_allow_private_urls,
+    feed_max_parsed_items,
+    feed_max_response_bytes,
+    rss_entry_published,
+)
 from modules.security_utils import (
     SafeAiohttpResolver,
     SafeUrlPolicy,
     UnsafeUrlError,
     safe_aiohttp_request,
 )
-
-DEFAULT_MAX_FEED_RESPONSE_BYTES = 2 * 1024 * 1024
-DEFAULT_MAX_PARSED_FEED_ITEMS = 500
 
 
 def _useful_feed_content_type(content_type: str, feed_type: str) -> bool:
@@ -67,6 +77,10 @@ def _useful_feed_content_type(content_type: str, feed_type: str) -> bool:
     return media_type in {'application/json', 'text/json'} or media_type.endswith('+json')
 
 
+# Minimum wait before a feed retries after a declined or failed send.
+FAILED_SEND_BACKOFF_SECONDS = 30
+
+
 class FeedManager:
     """Manages RSS and API feed subscriptions"""
 
@@ -87,20 +101,10 @@ class FeedManager:
             self.max_message_length = 130
             self.default_output_format = '{emoji} {body|truncate:100} - {date}\n{link|truncate:50}'
             self.default_send_interval = 2.0
-            self.max_response_bytes = DEFAULT_MAX_FEED_RESPONSE_BYTES
-            self.max_parsed_items = DEFAULT_MAX_PARSED_FEED_ITEMS
+            self.max_response_bytes = feed_max_response_bytes(bot.config)
+            self.max_parsed_items = feed_max_parsed_items(bot.config)
             self.shorten_feed_urls = False
-            if bot.config.has_section('Feed_Command'):
-                try:
-                    self.allow_private_urls = bot.config.getboolean(
-                        'Feed_Command',
-                        'allow_private_urls',
-                        fallback=False,
-                    )
-                except ValueError:
-                    self.allow_private_urls = False
-            else:
-                self.allow_private_urls = False
+            self.allow_private_urls = feed_allow_private_urls(bot.config)
         else:
             self.enabled = bot.config.getboolean('Feed_Manager', 'feed_manager_enabled', fallback=False)
             self.default_check_interval = bot.config.getint('Feed_Manager', 'default_check_interval_seconds', fallback=300)
@@ -136,41 +140,12 @@ class FeedManager:
             )
             self.default_output_format = bot.config.get('Feed_Manager', 'default_output_format', fallback='{emoji} {body|truncate:100} - {date}\n{link|truncate:50}')
             self.default_send_interval = bot.config.getfloat('Feed_Manager', 'default_message_send_interval_seconds', fallback=2.0)
-            self.max_response_bytes = max(
-                1024,
-                bot.config.getint(
-                    'Feed_Manager',
-                    'max_response_bytes',
-                    fallback=DEFAULT_MAX_FEED_RESPONSE_BYTES,
-                ),
-            )
-            self.max_parsed_items = max(
-                1,
-                bot.config.getint(
-                    'Feed_Manager',
-                    'max_parsed_items',
-                    fallback=DEFAULT_MAX_PARSED_FEED_ITEMS,
-                ),
-            )
+            self.max_response_bytes = feed_max_response_bytes(bot.config)
+            self.max_parsed_items = feed_max_parsed_items(bot.config)
             self.shorten_feed_urls = bot.config.getboolean(
                 'Feed_Manager', 'shorten_urls', fallback=False
             )
-            if bot.config.has_section('Feed_Command'):
-                try:
-                    feed_command_allow_private = bot.config.getboolean(
-                        'Feed_Command',
-                        'allow_private_urls',
-                        fallback=False,
-                    )
-                except ValueError:
-                    feed_command_allow_private = False
-            else:
-                feed_command_allow_private = False
-            self.allow_private_urls = bot.config.getboolean(
-                'Feed_Manager',
-                'allow_private_urls',
-                fallback=feed_command_allow_private,
-            )
+            self.allow_private_urls = feed_allow_private_urls(bot.config)
 
         # Rate limiting per domain
         self._domain_last_request: dict[str, float] = {}
@@ -188,6 +163,9 @@ class FeedManager:
         self._process_queue_lock: Optional[asyncio.Lock] = None
         # Persisted across runs so per-feed send intervals are respected without sleeping under the lock
         self._feed_last_send: dict[int, float] = {}
+        self._send_progress: dict[int, PartialSend] = {}
+        self._send_failures: dict[int, tuple[str, str]] = {}
+        self._pending_completions: OrderedDict[int, sqlite3.Row] = OrderedDict()
 
         self.logger.info("FeedManager initialized")
 
@@ -344,7 +322,6 @@ class FeedManager:
         feed_id = feed['id']
         feed_type = feed['feed_type']
         feed_url = feed['feed_url']
-        feed['channel_name']
 
         try:
             # Validate URL for SSRF protection
@@ -452,76 +429,81 @@ class FeedManager:
                         f"{entry.get('title', '')}{entry.get('link', '')}".encode()
                     ).hexdigest()
 
-                # Parse published date
-                published = None
-                if hasattr(entry, 'published_parsed') and entry.published_parsed:
-                    with contextlib.suppress(Exception):
-                        published = datetime(*entry.published_parsed[:6], tzinfo=timezone.utc)
-
                 all_items.append({
                     'id': item_id,
                     'title': entry.get('title', 'Untitled'),
                     'link': entry.get('link', ''),
                     'description': entry.get('description', ''),
-                    'published': published
+                    'published': rss_entry_published(entry),
                 })
 
-            # Apply sorting if configured (before filtering, so we can properly track the last item)
-            sort_config_str = feed.get('sort_config')
-            if sort_config_str:
-                try:
-                    sort_config = json.loads(sort_config_str) if isinstance(sort_config_str, str) else sort_config_str
-                    all_items = self._sort_items(all_items, sort_config)
-                except (json.JSONDecodeError, TypeError, Exception) as e:
-                    self.logger.warning(f"Error applying sort config for feed {feed['id']}: {e}")
-
-            # Reverse to get oldest first (if no sort config)
-            if not sort_config_str:
-                all_items.reverse()
-
-            # Now filter out items that have already been processed
-            # Check against both last_item_id and the feed_activity table for robust deduplication
-            items = []
-            processed_item_ids = set()
-
-            # Get all previously processed item IDs from feed_activity table
-            if last_item_id:
-                processed_item_ids.add(last_item_id)
-
-            # Query database for all processed item IDs for this feed
-            try:
-                with self.bot.db_manager.connection() as conn:
-                    cursor = conn.cursor()
-                    cursor.execute('''
-                        SELECT item_id FROM feed_activity WHERE feed_id = ?
-                        UNION
-                        SELECT item_id FROM feed_message_queue
-                        WHERE feed_id = ? AND sent_at IS NULL
-                          AND item_id IS NOT NULL AND trim(item_id) <> ''
-                    ''', (feed['id'], feed['id']))
-                    for row in cursor.fetchall():
-                        processed_item_ids.add(row[0])
-            except Exception as e:
-                self.logger.warning(f"Error querying processed items for feed {feed['id']}: {e}")
-
-            # Filter out already processed items
-            for item in all_items:
-                if item['id'] not in processed_item_ids:
-                    items.append(item)
-                else:
-                    self.logger.debug(f"Skipping already processed item {item['id']} for feed {feed['id']}")
-
-            # Update last_item_id if we have new items (use the last item from the sorted list)
-            if items:
-                # Use the last item from the original sorted list (all_items), not the filtered list
-                # This ensures we track the most recent item even if it was already processed
-                self._update_feed_last_item_id(feed['id'], all_items[-1]['id'])
-
-            return items
+            return self._select_new_items(feed, all_items, last_item_id)
 
         except Exception as e:
             self.logger.error(f"Error processing RSS feed: {e}")
             raise
+
+    def _select_new_items(
+        self, feed: dict[str, Any], all_items: list[dict[str, Any]], last_item_id: Any
+    ) -> list[dict[str, Any]]:
+        """Order a feed's parsed items and keep those not yet posted or queued.
+
+        Applies the feed's sort config (else reverses to oldest first), drops
+        items already in feed_activity or still pending in the queue, and
+        records the newest item seen as the feed's last_item_id.
+        """
+        # Apply sorting if configured (before filtering, so we can properly track the last item)
+        sort_config_str = feed.get('sort_config')
+        if sort_config_str:
+            try:
+                sort_config = json.loads(sort_config_str) if isinstance(sort_config_str, str) else sort_config_str
+                all_items = self._sort_items(all_items, sort_config)
+            except (json.JSONDecodeError, TypeError, Exception) as e:
+                self.logger.warning(f"Error applying sort config for feed {feed['id']}: {e}")
+
+        # Reverse to get oldest first (if no sort config)
+        if not sort_config_str:
+            all_items.reverse()
+
+        # Now filter out items that have already been processed
+        # Check against both last_item_id and the feed_activity table for robust deduplication
+        items = []
+        processed_item_ids = set()
+
+        # Get all previously processed item IDs from feed_activity table
+        if last_item_id:
+            processed_item_ids.add(last_item_id)
+
+        # Query database for all processed item IDs for this feed
+        try:
+            with self.bot.db_manager.connection() as conn:
+                cursor = conn.cursor()
+                cursor.execute('''
+                    SELECT item_id FROM feed_activity WHERE feed_id = ?
+                    UNION
+                    SELECT item_id FROM feed_message_queue
+                    WHERE feed_id = ? AND sent_at IS NULL
+                      AND item_id IS NOT NULL AND trim(item_id) <> ''
+                ''', (feed['id'], feed['id']))
+                for row in cursor.fetchall():
+                    processed_item_ids.add(row[0])
+        except Exception as e:
+            self.logger.warning(f"Error querying processed items for feed {feed['id']}: {e}")
+
+        # Filter out already processed items
+        for item in all_items:
+            if item['id'] not in processed_item_ids:
+                items.append(item)
+            else:
+                self.logger.debug(f"Skipping already processed item {item['id']} for feed {feed['id']}")
+
+        # Update last_item_id if we have new items (use the last item from the sorted list)
+        if items:
+            # Use the last item from the original sorted list (all_items), not the filtered list
+            # This ensures we track the most recent item even if it was already processed
+            self._update_feed_last_item_id(feed['id'], all_items[-1]['id'])
+
+        return items
 
     async def process_api_feed(self, feed: dict[str, Any]) -> list[dict[str, Any]]:
         """Process an API feed and return new items"""
@@ -580,10 +562,7 @@ class FeedManager:
 
             # Extract items
             id_field = parser_config.get('id_field', 'id')
-            title_field = parser_config.get('title_field', 'title')
-            description_field = parser_config.get('description_field', 'description')  # New: allow custom description field
-            timestamp_field = parser_config.get('timestamp_field', 'created_at')
-            emoji_field = parser_config.get('emoji_field', 'emoji')  # New: allow custom per-item emoji field
+            # title/description/timestamp/emoji fields are read by api_item_fields
 
             # Collect ALL items first (don't break early, as sorting may reorder them)
             all_items = []
@@ -596,104 +575,9 @@ class FeedManager:
                 if not item_id:
                     continue
 
-                # Parse timestamp if available - support nested paths
-                published = None
-                if timestamp_field:
-                    ts_value = self._get_nested_value(item_data, timestamp_field)
-                    if ts_value:
-                        try:
-                            if isinstance(ts_value, (int, float)):
-                                published = datetime.fromtimestamp(ts_value, tz=timezone.utc)
-                            elif isinstance(ts_value, str):
-                                # Try Microsoft date format first
-                                if ts_value.startswith('/Date('):
-                                    published = self._parse_microsoft_date(ts_value)
-                                else:
-                                    # Try ISO format
-                                    try:
-                                        published = datetime.fromisoformat(ts_value.replace('Z', '+00:00'))
-                                    except ValueError:
-                                        # Try common formats
-                                        for fmt in ['%Y-%m-%dT%H:%M:%S', '%Y-%m-%d %H:%M:%S', '%Y-%m-%d']:
-                                            try:
-                                                published = datetime.strptime(ts_value, fmt)
-                                                if published.tzinfo is None:
-                                                    published = published.replace(tzinfo=timezone.utc)
-                                                break
-                                            except ValueError:
-                                                continue
-                        except Exception:
-                            pass
+                all_items.append({'id': item_id, **api_item_fields(item_data, parser_config)})
 
-                # Get description - support nested paths
-                description = ''
-                if description_field:
-                    desc_value = self._get_nested_value(item_data, description_field)
-                    if desc_value:
-                        description = str(desc_value)
-
-                all_items.append({
-                    'id': item_id,
-                    'title': self._get_nested_value(item_data, title_field, 'Untitled'),
-                    'emoji': self._get_nested_value(item_data, emoji_field, ''),
-                    'link': item_data.get('link', ''),
-                    'description': description,
-                    'published': published,
-                    'raw': item_data  # Store full raw response for field access
-                })
-
-            # Apply sorting if configured (before filtering, so we can properly track the last item)
-            sort_config_str = feed.get('sort_config')
-            if sort_config_str:
-                try:
-                    sort_config = json.loads(sort_config_str) if isinstance(sort_config_str, str) else sort_config_str
-                    all_items = self._sort_items(all_items, sort_config)
-                except (json.JSONDecodeError, TypeError, Exception) as e:
-                    self.logger.warning(f"Error applying sort config for feed {feed['id']}: {e}")
-
-            # Reverse to get oldest first (if no sort config)
-            if not sort_config_str:
-                all_items.reverse()
-
-            # Now filter out items that have already been processed
-            # Check against both last_item_id and the feed_activity table for robust deduplication
-            items = []
-            processed_item_ids = set()
-
-            # Get all previously processed item IDs from feed_activity table
-            if last_item_id:
-                processed_item_ids.add(last_item_id)
-
-            # Query database for all processed item IDs for this feed
-            try:
-                with self.bot.db_manager.connection() as conn:
-                    cursor = conn.cursor()
-                    cursor.execute('''
-                        SELECT item_id FROM feed_activity WHERE feed_id = ?
-                        UNION
-                        SELECT item_id FROM feed_message_queue
-                        WHERE feed_id = ? AND sent_at IS NULL
-                          AND item_id IS NOT NULL AND trim(item_id) <> ''
-                    ''', (feed['id'], feed['id']))
-                    for row in cursor.fetchall():
-                        processed_item_ids.add(row[0])
-            except Exception as e:
-                self.logger.warning(f"Error querying processed items for feed {feed['id']}: {e}")
-
-            # Filter out already processed items
-            for item in all_items:
-                if item['id'] not in processed_item_ids:
-                    items.append(item)
-                else:
-                    self.logger.debug(f"Skipping already processed item {item['id']} for feed {feed['id']}")
-
-            # Update last_item_id if we have new items (use the last item from the sorted list)
-            if items:
-                # Use the last item from the original sorted list (all_items), not the filtered list
-                # This ensures we track the most recent item even if it was already processed
-                self._update_feed_last_item_id(feed['id'], all_items[-1]['id'])
-
-            return items
+            return self._select_new_items(feed, all_items, last_item_id)
 
         except Exception as e:
             self.logger.error(f"Error processing API feed: {e}")
@@ -900,16 +784,19 @@ class FeedManager:
         except Exception as e:
             self.logger.error(f"Error updating feed last item ID: {e}")
 
+    @staticmethod
+    def _insert_feed_activity(conn: sqlite3.Connection, feed_id: int, item_id: str, item_title: str) -> None:
+        conn.execute(
+            """INSERT INTO feed_activity (feed_id, item_id, item_title, message_sent)
+               VALUES (?, ?, ?, 1)""",
+            (feed_id, item_id, item_title[:200]),
+        )
+
     def _record_feed_activity(self, feed_id: int, item_id: str, item_title: str):
-        """Record that a feed item was processed"""
+        """Record activity outside the queue delivery transaction."""
         try:
-            with self.bot.db_manager.connection() as conn:
-                cursor = conn.cursor()
-                cursor.execute('''
-                    INSERT INTO feed_activity (feed_id, item_id, item_title, message_sent)
-                    VALUES (?, ?, ?, 1)
-                ''', (feed_id, item_id, item_title[:200]))  # Limit title length
-                conn.commit()
+            with self.bot.db_manager.connection() as conn, conn:
+                self._insert_feed_activity(conn, feed_id, item_id, item_title)
         except Exception as e:
             self.logger.error(f"Error recording feed activity: {e}")
 
@@ -926,6 +813,67 @@ class FeedManager:
         except Exception as e:
             self.logger.error(f"Error recording feed error: {e}")
 
+    def _complete_delivery(self, msg: sqlite3.Row) -> bool:
+        """Commit queued → accepted and its deduplication record together."""
+        with self.bot.db_manager.connection() as conn, conn:
+            updated = conn.execute(
+                """UPDATE feed_message_queue SET sent_at = CURRENT_TIMESTAMP
+                   WHERE id = ? AND feed_id = ? AND item_id IS ? AND sent_at IS NULL""",
+                (msg["id"], msg["feed_id"], msg["item_id"]),
+            )
+            if not updated.rowcount:
+                return False
+            # Legacy rows predating item IDs have no identity to deduplicate.
+            if msg["item_id"] is not None:
+                self._insert_feed_activity(conn, msg["feed_id"], msg["item_id"], msg["item_title"] or "")
+            return True
+
+    def _delivery_due(self, msg: sqlite3.Row, now: float) -> bool:
+        last = self._feed_last_send.get(msg["feed_id"])
+        interval = msg["message_send_interval_seconds"] or self.default_send_interval
+        if msg["feed_id"] in self._send_failures:
+            interval = max(interval, FAILED_SEND_BACKOFF_SECONDS)
+        return last is None or now - last >= interval
+
+    def _select_due_messages(self, now: float, limit: int = 100) -> list[sqlite3.Row]:
+        """Take one message per ready feed per round, in priority order."""
+        with self.bot.db_manager.connection() as conn:
+            conn.row_factory = sqlite3.Row
+            # A row may still be queued even if it is cooling down or outside this batch.
+            for queue_id in list(self._send_progress):
+                if not conn.execute(
+                    "SELECT 1 FROM feed_message_queue WHERE id = ? AND sent_at IS NULL", (queue_id,)
+                ).fetchone():
+                    del self._send_progress[queue_id]
+            feeds = conn.execute("""
+                SELECT id AS feed_id, message_send_interval_seconds
+                FROM feed_subscriptions AS f
+                WHERE EXISTS (SELECT 1 FROM feed_message_queue AS q
+                              WHERE q.feed_id = f.id AND q.sent_at IS NULL)
+            """)
+            streams = []
+            for feed in feeds:
+                if not self._delivery_due(feed, now):
+                    continue
+                # The partial index supplies the order. Each cursor is lazy,
+                # so pending completions can be skipped before counting the batch.
+                rows = conn.execute("""
+                    SELECT id, feed_id, channel_name, message, item_id, item_title,
+                           priority, queued_at, ? AS message_send_interval_seconds
+                    FROM feed_message_queue
+                    WHERE feed_id = ? AND sent_at IS NULL
+                    ORDER BY priority DESC, queued_at, id
+                """, (feed["message_send_interval_seconds"], feed["feed_id"]))
+                streams.append(enumerate(row for row in rows if row["id"] not in self._pending_completions))
+
+            def order(entry):
+                round_number, row = entry
+                priority = row["priority"]
+                return (round_number, priority is None, -(priority or 0), row["queued_at"] or "", row["id"])
+
+            merged = heapq.merge(*streams, key=order)
+            return [row for _, row in islice(merged, limit)]
+
     async def process_message_queue(self):
         """Process queued feed messages and send them at configured intervals"""
         if self._process_queue_lock is None:
@@ -935,74 +883,79 @@ class FeedManager:
         async with self._process_queue_lock:
             await self._process_message_queue_inner()
 
+    async def _finish_accepted_message(self, msg: sqlite3.Row) -> bool:
+        """Retry only the database write until the row is sent or gone."""
+        queue_id = msg["id"]
+        retry = queue_id in self._pending_completions
+        self._pending_completions[queue_id] = msg
+        try:
+            updated = await asyncio.to_thread(self._complete_delivery, msg)
+        except Exception as e:
+            if not retry:
+                warning = f"Feed message {queue_id} accepted but completion failed. Retry may duplicate it after restart: {e}"
+                self.logger.error(warning)
+                await asyncio.to_thread(self._record_feed_error, msg["feed_id"], "other", warning)
+            return False
+
+        del self._pending_completions[queue_id]
+        if updated:
+            title = msg["item_title"] or ""
+            self.logger.debug(f"Sent queued feed message to {msg['channel_name']}: {title[:50]}")
+        else:
+            self.logger.warning(
+                f"Feed message {queue_id} accepted but no longer queued; "
+                "it was not recorded as sent"
+            )
+        return True
+
     async def _process_message_queue_inner(self):
         """Body of process_message_queue (runs under _process_queue_lock)."""
         try:
-            # Get all unsent messages, ordered by priority and queue time
-            db_path = str(self.db_path)  # Ensure string, not Path object
-            with self.bot.db_manager.connection() as conn:
-                conn.row_factory = sqlite3.Row
-                cursor = conn.cursor()
-                cursor.execute('''
-                    SELECT q.id, q.feed_id, q.channel_name, q.message, q.item_id, q.item_title,
-                           f.message_send_interval_seconds
-                    FROM feed_message_queue q
-                    JOIN feed_subscriptions f ON q.feed_id = f.id
-                    WHERE q.sent_at IS NULL
-                    ORDER BY q.priority DESC, q.queued_at ASC
-                    LIMIT 100
-                ''')
-                messages = cursor.fetchall()
+            # Stop after one failed retry to limit lock waits. Rotate it behind other rows.
+            while self._pending_completions:
+                pending = next(iter(self._pending_completions.values()))
+                if not await self._finish_accepted_message(pending):
+                    self._pending_completions.move_to_end(pending["id"])
+                    break
 
-            if not messages:
-                return
-
+            # Open and close SQLite on the worker before awaiting radio I/O.
+            messages = await asyncio.to_thread(self._select_due_messages, time.time())
             for msg in messages:
+                # An earlier send in this batch may have started a cooldown.
+                if not self._delivery_due(msg, time.time()):
+                    continue
                 feed_id = msg['feed_id']
                 channel_name = msg['channel_name']
                 message_text = msg['message']
-                queue_id = msg['id']
-                item_id = msg['item_id']
-                item_title = msg['item_title']
 
-                # Get send interval for this feed (default if not set)
-                send_interval = msg['message_send_interval_seconds'] or self.default_send_interval
-
-                # Skip messages whose feed interval hasn't elapsed yet; the next
-                # scheduler tick (2 s) will retry without blocking under the lock.
-                if feed_id in self._feed_last_send:
-                    elapsed = time.time() - self._feed_last_send[feed_id]
-                    if elapsed < send_interval:
-                        continue
-
-                # Send the message
                 try:
-                    success = await self.bot.command_manager.send_channel_message(channel_name, message_text)
-
-                    if success:
-                        # Mark as sent
-                        with self.bot.db_manager.connection() as conn:
-                            cursor = conn.cursor()
-                            cursor.execute('''
-                                UPDATE feed_message_queue
-                                SET sent_at = CURRENT_TIMESTAMP
-                                WHERE id = ?
-                            ''', (queue_id,))
-                            conn.commit()
-
-                        # Record activity
-                        self._record_feed_activity(feed_id, item_id, item_title)
-                        self.logger.debug(f"Sent queued feed message to {channel_name}: {item_title[:50]}")
-                        self._feed_last_send[feed_id] = time.time()
-                    else:
-                        self.logger.warning(f"Failed to send queued feed message to channel {channel_name}")
-                        self._record_feed_error(feed_id, 'channel', f"Failed to send to channel {channel_name}")
-                        # Don't mark as sent, will retry later
-
+                    outcome = await send_with_progress(
+                        self.bot.command_manager, self._send_progress, msg["id"], channel_name, message_text
+                    )
+                    accepted = outcome.ok
                 except Exception as e:
-                    self.logger.error(f"Error sending queued feed message: {e}")
-                    self._record_feed_error(feed_id, 'other', str(e))
-                    # Don't mark as sent, will retry later
+                    accepted = False
+                    failure = ("other", str(e))
+                else:
+                    if outcome.partial:
+                        failure = (
+                            "channel",
+                            f"channel {channel_name} accepted {outcome.accepted_chunks} of {outcome.total_chunks} chunks",
+                        )
+                    elif not accepted:
+                        failure = ("channel", f"Failed to send to channel {channel_name}")
+
+                self._feed_last_send[feed_id] = time.time()
+                if accepted:
+                    self._send_failures.pop(feed_id, None)
+                    await self._finish_accepted_message(msg)
+                elif self._send_failures.get(feed_id) != failure:
+                    self._send_failures[feed_id] = failure
+                    if failure[0] == "channel":
+                        self.logger.warning(f"Failed to send queued feed message: {failure[1]}")
+                    else:
+                        self.logger.error(f"Error sending queued feed message: {failure[1]}")
+                    await asyncio.to_thread(self._record_feed_error, feed_id, *failure)
 
         except Exception as e:
             db_path = getattr(self, 'db_path', 'unknown')

@@ -1,0 +1,21 @@
+{
+  "name": "meshcore-bot-web-vendor",
+  "private": true,
+  "description": "Front-end libraries vendored into modules/web_viewer/static/. Run `npm run vendor` after changing a version.",
+  "scripts": {
+    "vendor": "npm ci --ignore-scripts --no-audit --no-fund && node sync.mjs"
+  },
+  "dependencies": {
+    "@fontsource-variable/dm-sans": "5.3.1",
+    "@fontsource-variable/outfit": "5.3.1",
+    "@fortawesome/fontawesome-free": "7.3.1",
+    "@maplibre/maplibre-gl-leaflet": "0.1.4",
+    "bootstrap": "5.3.9",
+    "chart.js": "4.6.3",
+    "js-sha256": "1.1.0",
+    "leaflet": "1.9.4",
+    "maplibre-gl": "6.22.0",
+    "socket.io-client": "4.8.4",
+    "vis-network": "10.1.7"
+  }
+}

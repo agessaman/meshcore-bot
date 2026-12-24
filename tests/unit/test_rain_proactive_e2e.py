@@ -16,6 +16,8 @@ import asyncio
 import configparser
 from unittest.mock import Mock
 
+from modules.commands.rain_command import RainNotifyPhase
+from modules.i18n import Translator
 from modules.service_plugins.weather_service import WeatherService
 from tests.unit._rain_harness import make_series
 
@@ -47,6 +49,7 @@ def build_service(series, monkeypatch, *, overrides=None):
     bot.logger = Mock()
     bot.config = cfg
     bot.db_manager = Mock()
+    bot.translator = Translator("en", "translations/")
 
     sends: list[tuple[str, str]] = []
 
@@ -116,6 +119,7 @@ def test_nws_path_accepts_cache_ttl_without_crashing(monkeypatch):
     bot.logger = Mock()
     bot.config = cfg
     bot.db_manager = Mock()
+    bot.translator = Translator("en", "translations/")
 
     sends: list[tuple[str, str]] = []
 
@@ -159,7 +163,7 @@ def test_incoming_above_threshold_pushes(monkeypatch):
     assert text.startswith("🌧️ Heads up — Rain starting in ~30min")
     assert "est" in text and "80%" in text
     assert text.endswith("near Nashville, TN")
-    assert service._rain_start_announced is True
+    assert service._rain_notify_phase is RainNotifyPhase.START_CONSUMED
     assert service._last_rain_start_time is not None
     assert len(text.encode("utf-8")) <= 145
 
@@ -169,8 +173,8 @@ def test_incoming_below_threshold_is_gated_and_left_unannounced(monkeypatch):
     asyncio.run(service._check_rain_nowcast())
 
     assert sends == []  # 30% < default 50% -> suppressed
-    # Critically: flag stays False so a later, higher-confidence poll can fire.
-    assert service._rain_start_announced is False
+    # Stay armed so a later, higher-confidence poll can fire.
+    assert service._rain_notify_phase is RainNotifyPhase.ARMED
     assert service._last_rain_start_time is None
 
 
@@ -207,7 +211,7 @@ def test_rain_ending_pushes_when_enabled(monkeypatch):
     assert len(sends) == 1
     text = sends[0][1]
     assert text.startswith("🌧️ Heads up — Rain ending in ~")
-    assert service._rain_end_announced is True
+    assert service._rain_notify_phase is RainNotifyPhase.END_CONSUMED
 
 
 def test_rain_ending_suppressed_when_disabled(monkeypatch):
@@ -226,6 +230,23 @@ def test_fires_once_per_episode(monkeypatch):
     asyncio.run(service._check_rain_nowcast())
     asyncio.run(service._check_rain_nowcast())  # same episode, already announced
     assert len(sends) == 1
+
+
+def test_dry_clear_rearms_without_resetting_cooldowns(monkeypatch):
+    series = make_series(**_INCOMING_HI)
+    service, sends = build_service(series, monkeypatch)
+    asyncio.run(service._check_rain_nowcast())
+    series.update(make_series(**_ENDING))
+    asyncio.run(service._check_rain_nowcast())
+    assert service._rain_notify_phase is RainNotifyPhase.END_CONSUMED
+    start, end = service._last_rain_start_time, service._last_rain_end_time
+    assert start is not None and end is not None
+
+    series.update(make_series())
+    asyncio.run(service._check_rain_nowcast())
+    assert service._rain_notify_phase is RainNotifyPhase.ARMED
+    assert (service._last_rain_start_time, service._last_rain_end_time) == (start, end)
+    assert len(sends) == 2
 
 
 # --- gallery (visual): run with -s to eyeball the pushes --------------------

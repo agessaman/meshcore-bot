@@ -14,6 +14,7 @@
 #   ./install-service.sh          # Normal installation (non-destructive if already installed)
 #   ./install-service.sh --upgrade # Upgrade mode (copies new files, updates dependencies)
 #   ./install-service.sh -u        # Short form of --upgrade
+#   ./install-service.sh -u --no-extras  # upgrade without the optional packages (profanity, geocoding, time zones)
 #   ./install-service.sh --update-venv           # Only refresh the venv, in place
 #   ./install-service.sh -u --update-venv        # Upgrade code, reuse the venv
 #
@@ -79,6 +80,7 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 # Parse command line arguments (before sudo check so help works)
 UPGRADE_MODE=false
 UPDATE_VENV=false
+INSTALL_EXTRAS=true
 for arg in "$@"; do
     case $arg in
         --upgrade|-u)
@@ -86,6 +88,14 @@ for arg in "$@"; do
             ;;
         --update-venv)
             UPDATE_VENV=true
+            ;;
+        --no-extras)
+            INSTALL_EXTRAS=false
+            ;;
+        --install-extras|-ie)
+            # Extras install by default now; still accepted so existing scripts keep
+            # working, and it overrides an earlier --no-extras.
+            INSTALL_EXTRAS=true
             ;;
         --help|-h)
             echo "MeshCore Bot Service Installation Script"
@@ -99,12 +109,15 @@ for arg in "$@"; do
             echo "                   nothing else is touched: no file sync, no service"
             echo "                   file changes. Combine with --upgrade to sync code"
             echo "                   and still skip the slow rebuild."
+            echo "  --no-extras      Skip the optional profanity filter, geocoding and"
+            echo "                   time zone packages, which are installed by default."
             echo "  --help, -h       Show this help message"
             echo ""
             echo "Examples:"
             echo "  $0                     # Normal installation (non-destructive if already installed)"
             echo "  $0 --upgrade           # Upgrade existing installation (rebuilds the venv)"
             echo "  $0 -u                  # Short form of --upgrade"
+            echo "  $0 -u --no-extras      # Upgrade without the optional packages"
             echo "  $0 --update-venv       # Refresh dependencies only, keeping the venv"
             echo "  $0 -u --update-venv    # Upgrade code and refresh the venv in place"
             exit 0
@@ -151,29 +164,6 @@ print_warning() {
 # Function to print error messages
 print_error() {
     echo -e "${RED}✗${NC}  $1"
-}
-
-# Function to ask yes/no question
-ask_yes_no() {
-    local prompt="$1"
-    local default="${2:-n}"
-    local response
-
-    if [[ "$default" == "y" ]]; then
-        prompt="${prompt} [Y/n]: "
-    else
-        prompt="${prompt} [y/N]: "
-    fi
-
-    while true; do
-        read -p "$(echo -e "${YELLOW}${prompt}${NC}")" response
-        response="${response:-$default}"
-        case "$response" in
-            [Yy]|[Yy][Ee][Ss]) return 0 ;;
-            [Nn]|[Nn][Oo])     return 1 ;;
-            *) echo "Please answer yes or no." ;;
-        esac
-    done
 }
 
 if [[ "$VENV_ONLY_MODE" == true ]]; then
@@ -373,48 +363,70 @@ venv_reuse_blocker() {
 }
 
 # Extra pip arguments for 32-bit ARM hosts (Raspberry Pi 2/3 on a 32-bit OS).
-#
-# Ten dependencies have no prebuilt armv7 wheel on PyPI and would compile from source on
-# the device - hours of work on a Cortex-A7 and a likely OOM at 1 GB RAM.  piwheels serves
-# prebuilt armv7 wheels and is already configured on Raspberry Pi OS via /etc/pip.conf;
-# passing it explicitly also covers Ubuntu armhf, DietPi and other 32-bit distros that do
-# not ship that default.  constraints-armv7.txt then closes the last two gaps, so the
-# install resolves entirely to wheels.  See that file for the measurements.
-#
-# Scoped to 32-bit ARM on purpose: the constraints hold two packages one version back, and
-# there is no reason to impose that on amd64/arm64.  Results go in ARMV7_PIP_ARGS, which is
-# empty on every other platform.
-ARMV7_PIP_ARGS=()
-configure_armv7_pip_args() {
-    local requirements="$1"
-    local constraints
+# Shared with the .deb postinst via scripts/armv7_pip_args.sh so the two install
+# paths cannot drift (issue #269).  See that helper and constraints-armv7.txt.
+_ARMV7_PIP_HELPER="$SCRIPT_DIR/scripts/armv7_pip_args.sh"
+if [ ! -f "$_ARMV7_PIP_HELPER" ]; then
+    print_error "Missing $_ARMV7_PIP_HELPER"
+    exit 1
+fi
+# shellcheck source=scripts/armv7_pip_args.sh
+source "$_ARMV7_PIP_HELPER"
 
-    ARMV7_PIP_ARGS=()
-    case "$(uname -m)" in
-        armv6l|armv7l) ;;
-        *) return 0 ;;
-    esac
+# Optional extras (profanity filter, geocoding, time zone lookup), installed on every run unless
+# --no-extras is given.  A rebuilt venv starts without them; an existing one
+# already has them, so pip only confirms they are present.  With --no-extras an
+# existing venv is left as it is, so anything installed earlier stays.  Failures
+# are non-fatal.  Runs before harden_venv_permissions so the new files get the
+# same permissions as the rest of the venv.  Always invoke pip via
+# `python -m pip` so a stale shebang cannot break installs.
+install_optional_extras() {
+    local venv_python="$1/bin/python"
 
-    ARMV7_PIP_ARGS+=(--extra-index-url https://www.piwheels.org/simple)
-    print_info "32-bit ARM detected; using piwheels prebuilt wheels to avoid on-device compilation"
+    if [[ "$INSTALL_EXTRAS" != true ]]; then
+        print_info "Skipping the optional profanity filter, geocoding and time zone packages (--no-extras)"
+        return 0
+    fi
 
-    constraints="$(dirname "$requirements")/constraints-armv7.txt"
-    if [ -f "$constraints" ]; then
-        ARMV7_PIP_ARGS+=(-c "$constraints")
+    print_info "Installing profanity filter packages..."
+    if "$venv_python" -m pip install --quiet "better-profanity>=0.7.0" "unidecode>=1.3.0"; then
+        print_success "Installed profanity filter packages"
     else
-        print_warning "constraints-armv7.txt not found next to $requirements"
-        print_warning "brotli and ephem will compile from source; this can take a while"
+        print_warning "Failed to install profanity filter packages (non-fatal)"
+    fi
+
+    print_info "Installing geocoding extras..."
+    if "$venv_python" -m pip install --quiet "pycountry>=23.12.0" "us>=2.0.0"; then
+        print_success "Installed geocoding extras"
+    else
+        print_warning "Failed to install geocoding extras (non-fatal)"
+    fi
+
+    # tzfpy is not in requirements.txt: PyPI has no 32-bit ARM wheel, and a
+    # source build needs Rust, which would abort the whole install.  piwheels has
+    # armv6l and armv7l wheels, so route this one through the armv7 pip arguments
+    # (which also catch a 32-bit userland on a 64-bit kernel); a failure here only
+    # means weather times fall back to the longitude estimate.
+    print_info "Installing time zone lookup..."
+    configure_armv7_pip_args "$INSTALL_DIR/requirements.txt"
+    if "$venv_python" -m pip install --quiet "${ARMV7_PIP_ARGS[@]}" "tzfpy>=2.1"; then
+        print_success "Installed time zone lookup"
+    else
+        print_warning "Failed to install time zone lookup (non-fatal)"
     fi
 }
 
 # Bring an existing virtualenv up to date with requirements.txt.  Plain
 # `pip install -r` (no --upgrade) is deliberate: it installs what is missing and
 # upgrades only what no longer satisfies a specifier, which is the fast path.
-# `--upgrade` would eagerly churn transitive dependencies on every run.  Extras
-# installed previously (profanity filter, geocoding) survive, unlike a rebuild.
+# `--upgrade` would eagerly churn transitive dependencies on every run.  The
+# optional extras are topped up here too, unless --no-extras is given.
+# Also rewrites console-script shebangs so an earlier .venv-build-$$ relocate
+# does not leave venv/bin/pip broken after --update-venv (issue #229).
 update_venv_in_place() {
     local venv="$1"
     local requirements="$2"
+    local rewrite_helper
 
     print_info "Reusing the existing virtualenv at $venv"
     print_info "Synchronizing dependencies from $requirements"
@@ -422,6 +434,20 @@ update_venv_in_place() {
     if ! "$venv/bin/python" -m pip install --quiet "${ARMV7_PIP_ARGS[@]}" -r "$requirements"; then
         print_error "Failed to update Python dependencies"
         print_info "Check your internet connection, or rebuild with: $0 --upgrade"
+        return 1
+    fi
+    install_optional_extras "$venv"
+
+    # Prefer the helper shipped with this installer invocation so --update-venv
+    # heals broken shebangs even before a full code sync lands under INSTALL_DIR.
+    if [ -f "$SCRIPT_DIR/scripts/rewrite_venv_shebangs.sh" ]; then
+        rewrite_helper="$SCRIPT_DIR/scripts/rewrite_venv_shebangs.sh"
+    else
+        rewrite_helper="$INSTALL_DIR/scripts/rewrite_venv_shebangs.sh"
+    fi
+    if ! bash "$rewrite_helper" "$venv"; then
+        print_error "Failed to rewrite virtualenv console-script shebangs"
+        print_info "Rebuild with: $0 --upgrade"
         return 1
     fi
 
@@ -517,7 +543,7 @@ else
     else
         print_warning "User $SERVICE_USER already exists (skipping creation)"
     fi
-    
+
     # Add user to dialout group for serial port access (Linux)
     print_info "Configuring serial port access permissions"
     if getent group dialout > /dev/null 2>&1; then
@@ -531,7 +557,7 @@ else
         print_warning "dialout group not found - serial port access may require manual configuration"
         print_info "If using serial connection, you may need to: sudo usermod -a -G dialout $SERVICE_USER"
     fi
-    
+
     # Also check for other common serial port groups (tty, uucp, lock)
     for group in tty uucp lock; do
         if getent group "$group" > /dev/null 2>&1; then
@@ -780,40 +806,24 @@ if [[ "$VENV_UPDATED_IN_PLACE" != true ]]; then
         print_error "Failed to activate the newly built virtual environment"
         exit 1
     fi
+    # Console scripts still embed the .venv-build-$$ shebang; rewrite before any
+    # later call to venv/bin/pip or other entry points (see issue #229).  Keep
+    # VENV_OLD until rewrite succeeds so a failure can restore the prior tree.
+    if ! bash "$INSTALL_DIR/scripts/rewrite_venv_shebangs.sh" "$INSTALL_DIR/venv"; then
+        print_error "Failed to rewrite virtualenv console-script shebangs after relocate"
+        if [ -d "$VENV_OLD" ]; then
+            rm -rf "$INSTALL_DIR/venv"
+            mv "$VENV_OLD" "$INSTALL_DIR/venv"
+            print_warning "Restored the previous virtualenv after shebang rewrite failure"
+        fi
+        exit 1
+    fi
     rm -rf "$VENV_OLD"
     print_success "Installed all Python dependencies into a fresh virtual environment"
 fi
 
-# Optional extras.  A rebuild starts empty so these have to be re-chosen; an
-# in-place update keeps whatever was installed before, so don't re-prompt.
-if [[ "$VENV_UPDATED_IN_PLACE" == true ]]; then
-    print_info "Kept any optional packages already installed in the virtualenv"
-else
-    echo ""
-    print_info "Optional feature packages are available:"
-    echo "  • Profanity filter (better-profanity, unidecode) — drop/censor offensive messages"
-    echo "  • Geocoding extras (pycountry, us) — improved country/state name resolution"
-    echo ""
-
-    if ask_yes_no "Install profanity filter packages? (recommended if using the profanity filter feature)" "n"; then
-        print_info "Installing profanity filter packages..."
-        "$INSTALL_DIR/venv/bin/pip" install --quiet "better-profanity>=0.7.0" "unidecode>=1.3.0" || {
-            print_warning "Failed to install profanity filter packages (non-fatal)"
-        }
-        print_success "Installed profanity filter packages"
-    else
-        print_info "Skipping profanity filter packages"
-    fi
-
-    if ask_yes_no "Install geocoding extras? (recommended if using location/path commands)" "n"; then
-        print_info "Installing geocoding extras..."
-        "$INSTALL_DIR/venv/bin/pip" install --quiet "pycountry>=23.12.0" "us>=2.0.0" || {
-            print_warning "Failed to install geocoding extras (non-fatal)"
-        }
-        print_success "Installed geocoding extras"
-    else
-        print_info "Skipping geocoding extras"
-    fi
+if [[ "$VENV_UPDATED_IN_PLACE" != true ]]; then
+    install_optional_extras "$INSTALL_DIR/venv"
 fi
 
 print_section "Step 5: Setting File Permissions"
@@ -866,7 +876,7 @@ if [[ "$IS_MACOS" == true ]]; then
     print_info "The service will be configured to start on boot and restart on failure"
     # Create LaunchDaemons directory if it doesn't exist
     mkdir -p "$LAUNCHD_DIR"
-    
+
     # Update plist with actual installation paths and copy to LaunchDaemons
     if [ -f "$LAUNCHD_DIR/$SERVICE_FILE" ] && [[ "$UPGRADE_MODE" != true ]]; then
         print_info "Plist file already exists at $LAUNCHD_DIR/$SERVICE_FILE"
@@ -894,12 +904,12 @@ with open('$LAUNCHD_DIR/$SERVICE_FILE', 'w') as f:
         fi
         print_success "Copied and configured plist file to $LAUNCHD_DIR/"
     fi
-    
+
     # Set ownership
     chown root:wheel "$LAUNCHD_DIR/$SERVICE_FILE"
     chmod 644 "$LAUNCHD_DIR/$SERVICE_FILE"
     print_success "Set plist permissions"
-    
+
     print_section "Step 7: Loading Service"
     # Check if service is already loaded
     if launchctl list "$PLIST_NAME" &>/dev/null; then
@@ -952,7 +962,7 @@ else
         systemctl daemon-reload
         print_success "Systemd configuration reloaded"
     fi
-    
+
     print_section "Step 7: Enabling Service"
     # Check if service is already enabled
     if systemctl is-enabled "$SERVICE_NAME" &>/dev/null; then

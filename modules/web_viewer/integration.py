@@ -21,6 +21,7 @@ from ..db_retention import (
     retention_delete_settings,
 )
 from ..utils import resolve_path
+from .ha_ingress import ha_ingress_enabled
 
 
 def normalized_web_viewer_password(config) -> str:
@@ -46,6 +47,23 @@ def normalized_web_viewer_password(config) -> str:
     return s
 
 
+def _viewer_environment() -> dict[str, str]:
+    """Environment for the viewer subprocess: ours, plus our import path.
+
+    The viewer runs as ``sys.executable app.py``. Launchers that add the
+    package's dependencies to ``sys.path`` from inside a wrapper script, as
+    Nix's Python wrappers do, leave the bare interpreter unable to import
+    them, so the child gets the bot's ``sys.path`` through ``PYTHONPATH``.
+    An existing ``PYTHONPATH`` is already part of ``sys.path`` and keeps its
+    place in the order.
+    """
+    env = os.environ.copy()
+    paths = [p for p in sys.path if p]
+    if paths:
+        env["PYTHONPATH"] = os.pathsep.join(paths)
+    return env
+
+
 class BotIntegration:
     """Simple bot integration for web viewer compatibility"""
 
@@ -53,8 +71,12 @@ class BotIntegration:
     CIRCUIT_BREAKER_THRESHOLD = 3
     CIRCUIT_BREAKER_COOLDOWN_SEC = 60
 
-    # How often (seconds) the drain thread flushes the write queue
-    DRAIN_INTERVAL = 0.5
+    # Default for [Web_Viewer] packet_stream_flush_interval_seconds: how often the
+    # drain thread commits queued packet_stream rows. The realtime page polls
+    # every 2 s, so flushing faster only adds commits.
+    DRAIN_INTERVAL = 2.0
+    DRAIN_INTERVAL_MIN = 0.1
+    DRAIN_INTERVAL_MAX = 60.0
 
     # Bounded packet_stream write queue: producers block up to this long before drop/retry.
     _WRITE_QUEUE_PUT_TIMEOUT_SEC = 5.0
@@ -81,6 +103,8 @@ class BotIntegration:
             except (ValueError, TypeError, OSError):
                 maxsize = 1000
         self._write_queue_maxsize = max(1, int(maxsize))
+        self.drain_interval = self._load_drain_interval()
+        self.packet_stream_enabled = self._get_bool_config("packet_stream_enabled", True)
         # Batched write queue: avoids a per-insert sqlite3.connect() round-trip (bounded for RAM).
         self._write_queue: queue.Queue = queue.Queue(maxsize=self._write_queue_maxsize)
         self._drain_stop = threading.Event()
@@ -98,7 +122,40 @@ class BotIntegration:
         if getattr(self, 'http_session', None):
             self.http_session.headers['X-Stream-Token'] = self._stream_token
         # Start background drain thread after table is confirmed to exist
-        self._start_drain_thread()
+        if self.packet_stream_enabled:
+            self._start_drain_thread()
+        else:
+            self.bot.logger.info(
+                "packet_stream writes are off ([Web_Viewer] packet_stream_enabled = false); "
+                "the realtime page and dashboard packet tiles will have no new packets"
+            )
+
+    def _get_bool_config(self, key: str, fallback: bool) -> bool:
+        """Read a bool from [Web_Viewer] config with a fallback for bad values."""
+        try:
+            return bool(self.bot.config.getboolean("Web_Viewer", key, fallback=fallback))
+        except (ValueError, TypeError, OSError, AttributeError):
+            return fallback
+
+    def _load_drain_interval(self) -> float:
+        """[Web_Viewer] packet_stream_flush_interval_seconds, clamped to a sane range."""
+        interval = self._get_float_config("packet_stream_flush_interval_seconds", self.DRAIN_INTERVAL)
+        return min(self.DRAIN_INTERVAL_MAX, max(self.DRAIN_INTERVAL_MIN, interval))
+
+    def _tune_write_connection(self, conn) -> None:
+        """Give a packet_stream write connection the database's synchronous level.
+
+        These connections bypass DBManager, and SQLite's default FULL would
+        sync the WAL on every commit.
+        """
+        import sqlite3
+
+        try:
+            level = self.bot.db_manager.sqlite_synchronous(for_web_viewer=True)
+        except Exception:
+            return
+        with suppress(sqlite3.OperationalError):
+            conn.execute(f"PRAGMA synchronous={level}")
 
     def _get_float_config(self, key: str, fallback: float) -> float:
         """Read float from [Web_Viewer] config with sane fallback."""
@@ -334,7 +391,7 @@ class BotIntegration:
         return supported
 
     def _start_drain_thread(self) -> None:
-        """Start the background thread that flushes the write queue every DRAIN_INTERVAL seconds."""
+        """Start the background thread that flushes the write queue every drain_interval seconds."""
         self._drain_thread = threading.Thread(
             target=self._drain_loop,
             name="packet-stream-drain",
@@ -343,9 +400,9 @@ class BotIntegration:
         self._drain_thread.start()
 
     def _drain_loop(self) -> None:
-        """Background loop: flush the write queue every DRAIN_INTERVAL seconds."""
+        """Background loop: flush the write queue every drain_interval seconds."""
         while not self._drain_stop.is_set():
-            self._drain_stop.wait(timeout=self.DRAIN_INTERVAL)
+            self._drain_stop.wait(timeout=self.drain_interval)
             self._flush_write_queue()
 
     def _requeue_rows(self, rows: list[tuple]) -> None:
@@ -381,6 +438,7 @@ class BotIntegration:
             for attempt in range(max_retries):
                 try:
                     with closing(sqlite3.connect(str(db_path), timeout=self.sqlite_connect_timeout_sec)) as conn:
+                        self._tune_write_connection(conn)
                         if self._packet_stream_has_dim_columns(conn):
                             conn.executemany(
                                 'INSERT INTO packet_stream '
@@ -424,6 +482,8 @@ class BotIntegration:
         path_len, bytes_per_hop) values for packet rows; command/message/other
         row types pass None and store NULLs.
         """
+        if not getattr(self, "packet_stream_enabled", True):
+            return
         item = (time.time(), data_json, row_type, *(dims or (None, None, None, None)))
         try:
             self._write_queue.put(item, timeout=self._WRITE_QUEUE_PUT_TIMEOUT_SEC)
@@ -517,6 +577,20 @@ class BotIntegration:
             _number('bytes_per_hop'),
         )
 
+    @staticmethod
+    def _on_air_content(message, fallback: str = "") -> str:
+        """Return the on-air body for web-viewer capture.
+
+        Command matching may have stripped @[mentions] from ``message.content``
+        (#267). Prefer ``original_content``. Mocks may lack that field
+        (MagicMock would invent a non-str attribute), so only honor a real string.
+        """
+        original = getattr(message, "original_content", None)
+        if isinstance(original, str) and original:
+            return original
+        content = getattr(message, "content", fallback)
+        return content if isinstance(content, str) else fallback
+
     def capture_command(self, message, command_name, response, success, command_id=None):
         """Capture command data and store in database for web viewer"""
         try:
@@ -526,12 +600,13 @@ class BotIntegration:
             # Extract data from message object
             user = getattr(message, 'sender_id', 'Unknown')
             channel = getattr(message, 'channel', 'Unknown')
-            user_input = getattr(message, 'content', f'/{command_name}')
+            user_input = self._on_air_content(message, fallback=f'/{command_name}')
 
             # Get repeat information if transmission tracker is available
             repeat_count = 0
             repeater_prefixes = []
             repeater_counts = {}
+            reply_packet_hash = None
             if (hasattr(self.bot, 'transmission_tracker') and
                 self.bot.transmission_tracker and
                 command_id):
@@ -539,6 +614,7 @@ class BotIntegration:
                 repeat_count = repeat_info.get('repeat_count', 0)
                 repeater_prefixes = repeat_info.get('repeater_prefixes', [])
                 repeater_counts = repeat_info.get('repeater_counts', {})
+                reply_packet_hash = repeat_info.get('packet_hash')
 
             # Construct command data structure
             command_data = {
@@ -554,6 +630,13 @@ class BotIntegration:
                 'repeater_counts': repeater_counts,  # Count per repeater prefix
                 'command_id': command_id  # Store command_id for later updates
             }
+            # Packet hashes tie the command to the packets the radio heard: the
+            # message that triggered it and, once a repeater echoes it, the reply.
+            trigger_packet_hash = self._message_packet_hash(message)
+            if trigger_packet_hash:
+                command_data['trigger_packet_hash'] = trigger_packet_hash
+            if reply_packet_hash:
+                command_data['reply_packet_hash'] = reply_packet_hash
 
             # Convert non-serializable objects to strings
             serializable_data = self._make_json_serializable(command_data)
@@ -574,15 +657,29 @@ class BotIntegration:
                 'timestamp': time.time(),
                 'sender': getattr(message, 'sender_id', ''),
                 'channel': getattr(message, 'channel', ''),
-                'content': getattr(message, 'content', ''),
+                'content': self._on_air_content(message),
                 'snr': str(getattr(message, 'snr', '')),
                 'hops': getattr(message, 'hops', None),
                 'path': getattr(message, 'path', ''),
                 'is_dm': bool(getattr(message, 'is_dm', False)),
             }
+            packet_hash = self._message_packet_hash(message)
+            if packet_hash:
+                data['packet_hash'] = packet_hash
             self._insert_packet_stream_row(json.dumps(data), 'message', "channel message")
         except Exception as e:
             self.bot.logger.debug(f"Error storing channel message for web viewer: {e}")
+
+    @staticmethod
+    def _message_packet_hash(message) -> Optional[str]:
+        """Hash of the RF packet correlated with *message*, or None when there wasn't one."""
+        routing_info = getattr(message, 'routing_info', None) or {}
+        if not isinstance(routing_info, dict):
+            return None
+        packet_hash = routing_info.get('packet_hash')
+        if packet_hash and str(packet_hash).strip('0'):
+            return packet_hash
+        return None
 
     def capture_packet_routing(self, routing_data):
         """Capture packet routing data and store in database for web viewer"""
@@ -626,6 +723,7 @@ class BotIntegration:
                     conn.execute(
                         f"PRAGMA busy_timeout={int(self.sqlite_connect_timeout_sec * 1000)}"
                     )
+                    self._tune_write_connection(conn)
                     yield conn
 
             deleted_count = delete_timestamp_rows_in_chunks(
@@ -832,7 +930,11 @@ class WebViewerIntegration:
 
         # Insecure but allowed: binding to all interfaces without a password.
         # Only warn when the web viewer is configured to run at startup.
-        if self.enabled and self.host == "0.0.0.0":
+        # With Home Assistant ingress the viewer fails closed: requests that do
+        # not come through the Supervisor are refused with 403 until a password
+        # is set, so the open-bind warning does not apply.
+        ha_ingress = ha_ingress_enabled(self.bot.config)
+        if self.enabled and self.host == "0.0.0.0" and not ha_ingress:
             if not normalized_web_viewer_password(self.bot.config):
                 self.logger.error(
                     "Web viewer is configured with host = 0.0.0.0 and no "
@@ -914,7 +1016,7 @@ class WebViewerIntegration:
     def start_viewer(self):
         """Start the web viewer in a separate thread"""
         if self.running:
-            self.logger.warning("Web viewer is already running")
+            self.logger.debug("Web viewer is already running")
             return
 
         if not self._preflight_database_path():
@@ -1049,13 +1151,16 @@ class WebViewerIntegration:
             config_path = getattr(self.bot, 'config_file', 'config.ini')
             config_path = str(Path(config_path).resolve()) if config_path else 'config.ini'
 
-            # Build command
+            # restart_viewer() starts the viewer again through this command.
+            # Pass our pid so a hard kill of the bot reaps the viewer; a
+            # standalone `app.py` run never goes through here.
             cmd = [
                 sys.executable,
                 str(viewer_script),
                 "--config", config_path,
                 "--host", self.host,
-                "--port", str(self.port)
+                "--port", str(self.port),
+                "--exit-with-parent", str(os.getpid()),
             ]
 
             if self.debug:
@@ -1090,7 +1195,8 @@ class WebViewerIntegration:
                 cmd,
                 stdout=popen_stdout,
                 stderr=popen_stderr,
-                text=True
+                text=True,
+                env=_viewer_environment(),
             )
 
             # Give it a moment to start up

@@ -60,7 +60,7 @@ bot_name = MeshCoreBot
 # Time window for correlating RF data with messages (seconds)
 rf_data_timeout = 15.0
 
-# Time to wait for RF data correlation (seconds)
+# Oldest RF log row (seconds) a channel message can be matched to by its contents
 message_correlation_timeout = 10.0
 
 # Enable enhanced correlation strategies
@@ -116,6 +116,14 @@ dm_max_flood_attempts = 2
 
 # Number of attempts before switching to flood mode
 dm_flood_after = 2
+
+# Shortest time in seconds to wait for a DM's ACK on each attempt. The radio's
+# own estimate is built from airtime and hop count with little fixed allowance,
+# so on fast presets a zero-hop attempt can wait barely a second, shorter than
+# the ACK takes to come back, and a delivered DM is reported as failed. An ACK
+# still ends the wait at once; this only delays giving up on a DM that is never
+# acknowledged. 0 uses the radio's estimate alone; at most 60.
+dm_min_ack_timeout = 8
 
 # Timezone for bot operations
 # Use standard timezone names (e.g., America/New_York, Europe/London, UTC)
@@ -406,11 +414,14 @@ max_prefix_range = 200
 enabled = true
 
 # Response format for multitest command results
-# Available fields: {sender}, {path_count}, {paths}, {listening_duration}
-# {sender}: Name/ID of message sender
+# Multitest's own fields: {path_count}, {paths}, {listening_duration}
 # {path_count}: Number of unique paths found
 # {paths}: Newline-separated list of paths
 # {listening_duration}: Listening window duration in seconds
+# Also takes the triggering message's placeholders: {sender}, {path}, {hops},
+# {hops_label}, {connection_info}, {timestamp}, {snr}, {rssi}, {packet_hash}.
+# A |filter (as the test command's response_format documents them) switches the
+# template from str.format to the piped engine; see config.ini.example.
 # Leave empty to use default format
 # Example: "Found {path_count} unique path(s) for @[{sender}]:\n{paths}"
 response_format = Found {path_count} unique path(s) for @[{sender}]:\n{paths}

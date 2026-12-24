@@ -1,8 +1,8 @@
 """Tests for zero-hop neighbor discovery (modules/neighbors_discovery.py).
 
 Ported from the meshcore-packet-capture project's test_neighbors.py, minus the
-device-lock tests (the bot serialises radio commands globally in
-modules/core.py _SerializedCommands, so the module takes no lock of its own).
+device-lock tests (the bot serialises radio frames globally in
+modules/core.py _serialize_command_frames, so the module takes no lock of its own).
 """
 
 from __future__ import annotations
@@ -314,6 +314,24 @@ async def test_discover_dedupes_keeping_strongest_snr(fast_cfg, no_sleep):
     entries = await nb.discover_neighbors(radio, fast_cfg, SELF_KEY, LOGGER)
     assert len(entries) == 1
     assert entries[0].snr == 9.0
+
+
+async def test_discover_keeps_inbound_snr_separately(fast_cfg, no_sleep):
+    """SNR_in is how well they heard us; it must not mix with how we heard them."""
+    radio = FakeRadio([
+        response(KEY_A, 9.0, SNR_in=-4.0),
+        response(KEY_A, 3.0, SNR_in=-1.5),
+        response(KEY_A, 5.0),  # a response without the inbound figure
+    ])
+    [found] = await nb.discover_neighbors(radio, fast_cfg, SELF_KEY, LOGGER)
+    assert found.snr == 9.0
+    assert found.snr_in == -1.5
+
+
+async def test_discover_leaves_inbound_snr_unset_when_absent(fast_cfg, no_sleep):
+    radio = FakeRadio([response(KEY_A, 2.0), response(KEY_B, 1.0, SNR_in="junk")])
+    entries = await nb.discover_neighbors(radio, fast_cfg, SELF_KEY, LOGGER)
+    assert [e.snr_in for e in entries] == [None, None]
 
 
 async def test_discover_accepts_uppercase_pubkeys_as_lowercase(fast_cfg, no_sleep):
@@ -763,6 +781,39 @@ def test_record_neighbors_accumulates_snr_as_sum_and_count(db):
     assert row["last_seen"] == "T3"
 
 
+def test_record_neighbors_accumulates_inbound_snr_on_its_own(db):
+    """A cycle without the inbound reading neither counts nor erases one."""
+    for snr_in, stamp in ((-4.0, "T1"), (None, "T2"), (2.0, "T3"), (None, "T4")):
+        nb.record_neighbors(
+            db, SELF_KEY,
+            [nb.NeighborEntry(pubkey=KEY_A, snr=5.0, heard_at=0.0, snr_in=snr_in)],
+            LOGGER, observed_at=stamp,
+        )
+    row = _link_rows(db)[0]
+    assert row["observation_count"] == 4
+    assert row["snr_count"] == 4
+    assert row["snr_in_sum"] == pytest.approx(-2.0)
+    assert row["snr_in_count"] == 2
+    assert row["best_snr_in"] == 2.0
+    assert row["last_snr_in"] == 2.0
+
+    with db.connection() as conn:
+        history = [r["snr_in"] for r in conn.execute(
+            "SELECT snr_in FROM neighbor_observations ORDER BY observed_at"
+        )]
+    assert history == [-4.0, None, 2.0, None]
+
+
+def test_record_neighbors_without_any_inbound_reading_leaves_it_null(db):
+    nb.record_neighbors(
+        db, SELF_KEY, [nb.NeighborEntry(pubkey=KEY_A, snr=5.0, heard_at=0.0)], LOGGER,
+    )
+    row = _link_rows(db)[0]
+    assert row["snr_in_count"] == 0
+    assert row["best_snr_in"] is None
+    assert row["last_snr_in"] is None
+
+
 def test_record_neighbors_keeps_previously_learned_scopes(db):
     """A stage-2-disabled cycle must not erase scopes an earlier cycle learned."""
     nb.record_neighbors(
@@ -809,3 +860,57 @@ def test_record_neighbors_reports_zero_on_database_error(tmp_path):
         [nb.NeighborEntry(pubkey=KEY_A, snr=1.0, heard_at=0.0)], LOGGER,
     )
     assert written == 0
+
+
+def _zero_hop_rows(db):
+    with db.connection() as conn:
+        return [dict(r) for r in conn.execute(
+            "SELECT * FROM observed_paths WHERE path_length = 0"
+        )]
+
+
+def test_record_neighbors_upserts_zero_hop_observed_path(db):
+    entries = [nb.NeighborEntry(pubkey=KEY_A, snr=7.5, heard_at=0.0,
+                                status=nb.STATUS_RESPONDED)]
+    assert nb.record_neighbors(db, SELF_KEY, entries, LOGGER) == 1
+    rows = _zero_hop_rows(db)
+    assert len(rows) == 1
+    assert rows[0]["public_key"] == KEY_A
+    assert rows[0]["path_hex"] == ""
+    assert rows[0]["path_length"] == 0
+    assert rows[0]["snr"] == 7.5
+    assert rows[0]["rssi"] is None
+
+
+def test_upsert_zero_hop_discover_does_not_clear_rssi(db):
+    with db.connection() as conn:
+        nb.upsert_zero_hop_observed_path(
+            conn.cursor(), KEY_A, snr=4.0, rssi=-80.0, update_rssi=True
+        )
+        conn.commit()
+        nb.upsert_zero_hop_observed_path(
+            conn.cursor(), KEY_A, snr=9.0, update_rssi=False
+        )
+        conn.commit()
+    rows = _zero_hop_rows(db)
+    assert len(rows) == 1
+    assert rows[0]["snr"] == 9.0
+    assert rows[0]["rssi"] == -80.0
+    assert rows[0]["observation_count"] == 2
+
+
+def test_upsert_zero_hop_preserves_signal_when_refresh_has_none(db):
+    """A later empty-path advert without RF figures must not NULL the row."""
+    with db.connection() as conn:
+        nb.upsert_zero_hop_observed_path(
+            conn.cursor(), KEY_A, snr=4.0, rssi=-80.0, update_rssi=True
+        )
+        conn.commit()
+        nb.upsert_zero_hop_observed_path(
+            conn.cursor(), KEY_A, snr=None, rssi=None, update_rssi=True
+        )
+        conn.commit()
+    rows = _zero_hop_rows(db)
+    assert rows[0]["snr"] == 4.0
+    assert rows[0]["rssi"] == -80.0
+    assert rows[0]["observation_count"] == 2

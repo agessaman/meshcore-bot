@@ -97,6 +97,19 @@ cmd
 
 ---
 
+### `contact`
+
+Share the bot's own contact card so you can add it and send DMs without waiting for an advert.
+
+**Usage:**
+```
+contact
+```
+
+**Response:** A clickable contact card containing the bot's public key and device name.
+
+---
+
 ### `version`
 
 Show the bot's current software version.
@@ -147,67 +160,79 @@ channels #general
 
 ---
 
-### `wx <zipcode>`
+### `wx [location] [option]`
 
-Get weather information for a US zip code using NOAA data.
+Current conditions and today's forecast for a place, plus a second message when weather alerts are active. By default the forecast comes from the National Weather Service, which covers the US; other providers cover the rest of the world. See [Weather Providers](weather-providers.md) for what each provider covers and how to combine them.
 
 **Aliases:** `weather`, `wxa`, `wxalert`
 
 **Usage:**
 ```
-wx <zipcode>
-weather <zipcode>
-wxa <zipcode>
-wxalert <zipcode>
+wx <zipcode | city | lat,lon> [tomorrow | hourly | Nd | alerts]
+wx [tomorrow | hourly | Nd]
 ```
 
 **Examples:**
 ```
 wx 98101
-weather 90210
-wxa 10001
+wx Seattle
+wx Portland, OR tomorrow
+wx 47.6062,-122.3321 hourly
+wx Spokane 5d
+wx 98101 alerts
+wx
 ```
 
-**Response:** Current weather conditions, forecast for tonight/tomorrow, and active weather alerts. Includes:
-- Current conditions (temperature, humidity, wind, etc.)
-- Short-term forecast (tonight, tomorrow)
-- Weather alerts if any are active
+**Options:**
+- `tomorrow`: tomorrow's forecast. NOAA gives its day and night periods; the other providers give one summary of the day.
+- `hourly`: the coming hours, as many as fit in one message.
+- `Nd` (or a bare number, or `7day`): one line per day for N days starting tomorrow, 2 to 16, with any provider. The reply stops where the provider's forecast does: about 7 days for NOAA, 9 for MET Norway, 6 for Environment Canada and 15 for Open-Meteo.
+- `alerts`: every active alert for the place, from the alerts provider.
 
-**Note:** Weather alerts are automatically included when available.
+**Providers:** `[Weather] weather_provider` sets the forecast source (`noaa`, `openmeteo`, `metno` or `eccc`; the default is `noaa`), and `[Wx_Command] weather_provider` overrides it for `wx` alone. `[Weather] alerts_provider` sets the alerts source separately. `openmeteo_fallback` covers places outside the forecast provider's coverage, and `failover_provider` covers the provider failing. [Weather Providers](weather-providers.md) explains each one.
+
+**With no location** (an option alone, such as `wx hourly`, is fine), `wx` uses, in order: a `custom.wxsim.default` or `custom.mqtt_weather.default` source, the sender's last advertised position, `[Weather] default_city`, and the bot's own position when `[Wx_Command] use_bot_location_when_no_location = true`.
+
+**Units** come from `[Weather] temperature_unit`, `wind_speed_unit` and `precipitation_unit`; the same keys in `[Wx_Command]` override them for `wx`, whatever the provider. WXSIM stations follow the temperature and wind units the same way. The default is °F, mph and inches.
+
+**The place is named** only when it adds information. A position (the sender's, the bot's or typed coordinates) is named when a place is found for it. With NOAA, a city is named when it is in another state than `[Weather] default_state`. With the other providers, a city is named when it is in another country than `default_country` (in the US, another state than `default_state`), and a place answered from Open-Meteo through `openmeteo_fallback` is named the same way. ZIP codes and cities in your own state (outside the US, your own country) are not named. With `[Weather] always_show_location = true`, every place a lookup finds is named, including ZIP codes; the name uses part of the message's length, and a ZIP code costs one extra lookup.
+
+**Custom sources:** a `custom.wxsim.<name>` or `custom.mqtt_weather.<name>` key in `[Weather]` answers `wx <name>` and `gwx <name>` from that station. WXSIM sources answer current conditions, `tomorrow` and `Nd` (from the first day in the station's file, which can be today or earlier); MQTT sources answer current conditions only. `hourly` and `alerts` reply that they are not available for these sources.
+
+**Scheduled messages:** `wx` and `gwx` can be used in `{cmd:...}` placeholders, for example `{cmd:wx 98101}`.
 
 ---
 
-### `gwx <location>`
+### `gwx [location] [option]`
 
-Get global weather information for any location worldwide using Open-Meteo API.
+The same command as `wx`, with its own name and its own provider setting, so a bot can answer `wx` from one provider and `gwx` from another. Its default provider is Open-Meteo, which covers the whole world, so the usual setup is `wx` for local US forecasts and `gwx` for anywhere else.
 
 **Aliases:** `globalweather`, `gwxa`
 
 **Usage:**
 ```
-gwx <location>
-globalweather <location>
-gwxa <location>
+gwx <city | city, country | zipcode | lat,lon> [tomorrow | hourly | Nd | alerts]
+gwx [tomorrow | hourly | Nd]
 ```
 
 **Examples:**
 ```
 gwx Tokyo
 gwx Paris, France
-gwx London
-globalweather New York
-gwx 35.6762,139.6503
+gwx London tomorrow
+gwx 35.6762,139.6503 hourly
+gwx Reykjavik 10d
 ```
 
-**Response:** Current weather conditions and forecast for the specified location, including:
-- Current temperature and conditions
-- Feels-like temperature
-- Wind speed and direction
-- Humidity
-- Dew point
-- Visibility
-- Pressure
-- Forecast for today/tonight and tomorrow
+**Options, no-location order and custom sources** work as for `wx`.
+
+**Providers:** `[Gwx_Command] weather_provider` sets the forecast source for `gwx`; without it, `gwx` uses Open-Meteo. The `[Weather]` settings for alerts, `openmeteo_fallback` and `failover_provider` apply to `gwx` as they do to `wx`. With Open-Meteo forecasts, the default `alerts_provider = auto` gives no alerts; set `alerts_provider` to get them. See [Weather Providers](weather-providers.md).
+
+**Units** come from `[Weather]`, and the same keys in `[Gwx_Command]` override them for `gwx`.
+
+**The place is named** as for `wx`, by the rules of `gwx`'s provider. A reply from `failover_provider` keeps that provider's name for the place.
+
+**Enabling:** `[Gwx_Command] enabled = false` turns `gwx` off, as for any other command.
 
 ---
 
@@ -282,7 +307,7 @@ When no location is given, uses the sender's companion location if known, then t
 
 ### `airplanes [location] [options]` / `overhead [lat,lon]`
 
-Get aircraft tracking information using ADS-B data from airplanes.live or compatible APIs.
+Get aircraft tracking information using ADS-B data from adsb.lol or any compatible readsb/ADSBExchange v2 API.
 
 **Aliases:** `aircraft`, `planes`, `adsb`, `overhead`
 
@@ -342,12 +367,12 @@ airplanes 47.6,-122.3 radius=25 closest
 **Configuration:**
 The command can be configured in `config.ini` under `[Airplanes_Command]`:
 - `enabled` - Enable/disable the command
-- `api_url` - API endpoint URL (default: `http://api.airplanes.live/v2/`)
+- `api_url` - API endpoint URL (default: `https://api.adsb.lol/v2/`). Existing configs that still point at `api.airplanes.live` are remapped to this default. A local readsb instance or any other host is left as-is.
 - `default_radius` - Default search radius in nautical miles
 - `max_results` - Maximum number of results to return
 - `url_timeout` - API request timeout in seconds
 
-**Note:** Uses companion location from database if available, otherwise falls back to bot location from config. The API is rate-limited to 1 request per second.
+**Note:** Uses companion location from database if available, otherwise falls back to bot location from config. Keep the command cooldown at 2 seconds to stay within typical public ADS-B rate limits.
 
 ---
 
@@ -750,7 +775,7 @@ tracer
 ```
 With no path, both use the path your message took to reach the bot (like the test command).
 
-**Config:** `[Trace_Command]` — `enabled`, `maximum_hops`, `trace_mode` (one_byte/two_byte), `timeout_base_seconds` (default 1.0), `timeout_per_hop_seconds` (default 0.5), `trace_retry_count` (default 2 attempts), `trace_retry_delay_seconds` (default 1.0), `update_graph_one_byte`, `update_graph_two_byte`. Total wait per attempt = base + (hops × per_hop). On failure, waits then retries up to `trace_retry_count` times.
+**Config:** `[Trace_Command]` — `enabled`, `maximum_hops`, `trace_mode` (one_byte/two_byte), `timeout_base_seconds` (default 2.0), `timeout_per_hop_seconds` (default 1.5), `trace_retry_count` (default 2 attempts), `trace_retry_delay_seconds` (default 1.0), `update_graph_one_byte`, `update_graph_two_byte`. Total wait per attempt = base + (hops × per_hop). On failure, waits then retries up to `trace_retry_count` times; a reply to an earlier attempt still counts until the last attempt times out.
 
 **Response:** Compact trace result: tag, hop count, SNR per hop, and optional graph update when enabled.
 
@@ -779,6 +804,27 @@ prefix free
 - Status (active/inactive)
 - Last seen time
 - Location (if available)
+
+**Data source:** By default the bot answers from its own database of repeaters it has
+heard. No external service is required, and `[External_Data] repeater_prefix_api_url`
+should be left **empty** — leaving it empty does not disable the command.
+
+Setting that option adds an optional external dataset on top: node counts come from the
+API while names and locations still come from the local database. The setting dates from
+when the project fetched data from `map.w0z.is`, which is defunct, and there is no
+drop-in public replacement. To serve your own, answer a plain `GET` with HTTP 200 and:
+
+```json
+{
+  "data": [
+    {"prefix": "AB", "node_count": 3, "node_names": ["Node One", "Node Two", "Node Three"]}
+  ]
+}
+```
+
+`prefix` is upper-cased by the bot, `node_count` is an integer, and `node_names` is a
+list of strings. The request times out after 10 seconds, and responses are cached for
+`repeater_prefix_cache_hours` (default 1).
 
 ---
 
@@ -858,8 +904,7 @@ Some commands use location data:
 - **`sun` and `moon`** - Use the bot's configured default location (`bot_latitude` and `bot_longitude` in config.ini), not the user's location from their advert
 - **`solar`** - Does not require location (provides global solar conditions)
 - **`solarforecast`** - Requires a location parameter (location name, repeater name, coordinates, or zipcode)
-- **`wx`** - Requires a zipcode parameter
-- **`gwx`** - Requires a location parameter
+- **`wx`** and **`gwx`** - Use the given location, or fall back to the sender's advertised position, `default_city` or the bot's position (see each command above)
 - **`aqi`** - Requires a location parameter
 
 ### API Keys
@@ -870,9 +915,9 @@ Some commands require API keys to be configured in `config.ini`:
 
 ### Weather Data
 
-- `wx` uses NOAA API (US locations only)
-- `gwx` uses Open-Meteo API (global locations)
-- Both provide current conditions and forecasts
+- `wx` answers from the National Weather Service by default, or from Open-Meteo, MET Norway or Environment Canada with `[Weather] weather_provider`.
+- `gwx` answers from Open-Meteo by default, for places anywhere in the world.
+- Alerts come from a separately chosen source. See [Weather Providers](weather-providers.md).
 
 ### Command Categories
 
@@ -1087,7 +1132,7 @@ schedule
 
 **Response:** Lists configured scheduled posts (each line shows the cron or preset schedule, or legacy `HH:MM` if you still use deprecated HHMM keys) plus current advert timing.
 
-**Note:** DM-only command by default. Cron day-of-week uses APScheduler numbering (0=Monday), not Vixie cron — see [Scheduled messages](configuration.md#scheduled-messages-scheduled_messages).
+**Note:** DM-only command by default. Cron day-of-week uses APScheduler numbering (0=Monday), not Vixie cron — see [Scheduled messages](scheduled-messages.md).
 
 ---
 

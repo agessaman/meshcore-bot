@@ -1,11 +1,15 @@
 version: 2
 
+# Version updates open against dev, where every PR lands first; dev reaches main
+# with each release. Security updates from Dependabot alerts ignore
+# target-branch and always open against main.
 updates:
   # GitHub Actions — the highest-value ecosystem here. Actions are pinned by major
   # tag (actions/checkout@v4), so a compromised or abandoned action is a real
   # supply-chain risk and these updates are few and easy to review.
   - package-ecosystem: github-actions
     directory: "/"
+    target-branch: dev
     schedule:
       interval: weekly
     groups:
@@ -20,9 +24,16 @@ updates:
   # by this cadence.
   - package-ecosystem: pip
     directory: "/"
+    target-branch: dev
     schedule:
       interval: monthly
     open-pull-requests-limit: 5
+    # constraints-armv7.txt holds these one release behind on purpose, so
+    # 32-bit ARM installs resolve to piwheels wheels. Raise them by hand only
+    # after piwheels has wheels for every Debian Python (see that file).
+    ignore:
+      - dependency-name: "ephem"
+      - dependency-name: "brotli"
     groups:
       python:
         patterns: ["*"]
@@ -34,6 +45,7 @@ updates:
   # runtime code, so monthly and grouped is plenty.
   - package-ecosystem: npm
     directory: "/"
+    target-branch: dev
     schedule:
       interval: monthly
     open-pull-requests-limit: 3
@@ -42,3 +54,21 @@ updates:
         patterns: ["*"]
     commit-message:
       prefix: "build(npm)"
+
+  # Front-end libraries vendored into modules/web_viewer/static/ — runtime code
+  # every viewer page loads, so security fixes matter here. Those arrive through
+  # Dependabot alerts as soon as an advisory is published; this schedule only
+  # covers ordinary releases. Majors come one per PR, since they can change how
+  # pages look. vendor-refresh.yml adds the regenerated files to each PR.
+  - package-ecosystem: npm
+    directory: "/scripts/web-vendor"
+    target-branch: dev
+    schedule:
+      interval: monthly
+    open-pull-requests-limit: 5
+    groups:
+      web-vendor:
+        patterns: ["*"]
+        update-types: ["minor", "patch"]
+    commit-message:
+      prefix: "build(vendor)"

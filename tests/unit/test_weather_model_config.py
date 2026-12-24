@@ -44,14 +44,14 @@ def test_gwx_blank_weather_model_omits_models_param(mock_logger, monkeypatch):
     cmd = GlobalWxCommand(_build_bot(mock_logger, config))
     captured = {}
 
-    def _fake_get(_url, params=None, timeout=0):
+    def _fake_get(_session, _url, params=None, timeout=0):
         captured["params"] = params
         response = Mock()
         response.ok = True
         response.json.return_value = _openmeteo_payload()
         return response
 
-    monkeypatch.setattr("modules.commands.alternatives.wx_international.requests.get", _fake_get)
+    monkeypatch.setattr("requests.Session.get", _fake_get)
 
     cmd.get_open_meteo_weather(47.6, -122.3, forecast_type="tomorrow")
     assert "models" not in captured["params"]
@@ -64,14 +64,14 @@ def test_gwx_unset_weather_model_uses_best_match(mock_logger, monkeypatch):
     cmd = GlobalWxCommand(_build_bot(mock_logger, config))
     captured = {}
 
-    def _fake_get(_url, params=None, timeout=0):
+    def _fake_get(_session, _url, params=None, timeout=0):
         captured["params"] = params
         response = Mock()
         response.ok = True
         response.json.return_value = _openmeteo_payload()
         return response
 
-    monkeypatch.setattr("modules.commands.alternatives.wx_international.requests.get", _fake_get)
+    monkeypatch.setattr("requests.Session.get", _fake_get)
 
     cmd.get_open_meteo_weather(47.6, -122.3, forecast_type="tomorrow")
     assert captured["params"]["models"] == "best_match"
@@ -124,3 +124,21 @@ def test_weather_service_unset_weather_model_uses_best_match(mock_logger):
 
     asyncio.run(service._get_weather_forecast())
     assert captured["params"]["models"] == "best_match"
+
+
+def test_weather_daily_job_tolerates_short_scheduler_delay(mock_logger):
+    config = configparser.ConfigParser()
+    config.add_section("Weather")
+    config.add_section("Weather_Service")
+    config.set("Weather_Service", "my_position_lat", "47.6")
+    config.set("Weather_Service", "my_position_lon", "-122.3")
+    config.set("Weather_Service", "weather_alarm", "06:00")
+
+    service = WeatherService(_build_bot(mock_logger, config))
+    service._setup_daily_forecast()
+    try:
+        job = service._forecast_scheduler.get_job("weather_daily_forecast")
+        assert job.misfire_grace_time == 300
+        assert job.coalesce is True
+    finally:
+        service._forecast_scheduler.shutdown(wait=False)

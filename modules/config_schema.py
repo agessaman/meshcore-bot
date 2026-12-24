@@ -50,8 +50,8 @@ LEGACY_ENABLED_KEY_RE = re.compile(r"^[a-z]+_enabled$")
 # behavior and the UI can never disagree.
 # Maps canonical section -> ordered ((legacy_section, legacy_key), ...).
 LEGACY_ENABLED_ALIASES: dict[str, tuple[tuple[str, str], ...]] = {
-    "Joke_Command": (("Jokes", "joke_enabled"),),
-    "DadJoke_Command": (("Jokes", "dadjoke_enabled"),),
+    "Joke_Command": (("Joke_Command", "joke_enabled"), ("Jokes", "joke_enabled")),
+    "DadJoke_Command": (("DadJoke_Command", "dadjoke_enabled"), ("Jokes", "dadjoke_enabled")),
     "Stats_Command": (("Stats_Command", "stats_enabled"), ("Stats", "stats_enabled")),
     "Sports_Command": (("Sports_Command", "sports_enabled"), ("Sports", "sports_enabled")),
     "Hacker_Command": (("Hacker_Command", "hacker_enabled"), ("Hacker", "hacker_enabled")),
@@ -79,7 +79,7 @@ STANDARD_SERVICE_KEYS = frozenset({
 })
 
 # Mesh channel → external target mappings in bridge service sections.
-BRIDGE_SECTIONS = frozenset({"DiscordBridge", "TelegramBridge"})
+BRIDGE_SECTIONS = frozenset({"DiscordBridge", "TelegramBridge", "MatrixBridge"})
 BRIDGE_CHANNEL_KEY_PREFIX = "bridge."
 
 # User-defined announcement triggers in Announcements_Command.
@@ -164,6 +164,11 @@ SECTIONS: dict[str, SectionMeta] = {
         "enabled": KeyMeta(type="bool"),
         "db_path": KeyMeta(),
         "local_dir_path": KeyMeta(),
+        "db_auto_recover": KeyMeta(type="bool", default="true"),
+        "sqlite_busy_timeout_ms": KeyMeta(type="int", default="30000"),
+        "sqlite_foreign_keys": KeyMeta(type="bool", default="true"),
+        "sqlite_journal_mode": KeyMeta(default="WAL"),
+        "sqlite_synchronous": KeyMeta(),
         # Advanced tuning knobs the code reads but config.ini.example does not
         # show. Listed here so unknown-key validation doesn't flag them; see
         # tests/test_config_schema_sync.py::test_every_config_read_key_is_known.
@@ -194,13 +199,18 @@ SECTIONS: dict[str, SectionMeta] = {
         "web_viewer_password": KeyMeta(),
         "auto_start": KeyMeta(type="bool"),
         "debug": KeyMeta(type="bool"),
+        # Home Assistant sidebar. Off unless the add-on sets it.
+        "ha_ingress": KeyMeta(type="bool", default="false"),
         # Advanced; read by the viewer but not shown in config.ini.example.
         "cors_allowed_origins": KeyMeta(),
         "packet_stream_write_queue_max": KeyMeta(type="int", default="1000"),
+        "packet_stream_flush_interval_seconds": KeyMeta(type="float", default="2"),
+        "packet_stream_enabled": KeyMeta(type="bool", default="true"),
         "restore_max_bytes": KeyMeta(type="int"),
         "sqlite_busy_timeout_ms": KeyMeta(type="int", default="60000"),
         "sqlite_foreign_keys": KeyMeta(type="bool", default="true"),
         "sqlite_journal_mode": KeyMeta(default="WAL"),
+        "sqlite_synchronous": KeyMeta(),
         "mesh_graph_cache_seconds": KeyMeta(type="int", default="30"),
         # Dashboard snapshot refresher — moves the landing page's aggregate
         # queries off the request path and accumulates trends that outlive the
@@ -213,6 +223,7 @@ SECTIONS: dict[str, SectionMeta] = {
     "Localization": SectionMeta(keys={
         "language": KeyMeta(default="en"),
         "translation_path": KeyMeta(default="translations/"),
+        "local_translation_path": KeyMeta(default="<local_dir_path>/translations"),
         "auto_detect_language": KeyMeta(type="bool", default="false"),
     }),
     "Webhook": SectionMeta(keys={
@@ -238,6 +249,19 @@ SECTIONS: dict[str, SectionMeta] = {
     }),
     "Weather_Service": SectionMeta(keys={
         "enabled": KeyMeta(type="bool"),
+        "weather_alerts_enabled": KeyMeta(type="bool", default="true"),
+        # Typed so the startup lint catches a malformed value -- an inline
+        # "# comment" on the value line most of all, since configparser keeps it
+        # in the string and the getint() in WeatherService.__init__ then raises,
+        # taking the entire service down with one terse log line.
+        "weather_alarm": KeyMeta(default="6:00"),
+        "poll_weather_alerts_interval": KeyMeta(type="int", default="600000"),
+        "poll_rain_nowcast_interval": KeyMeta(type="int", default="900000"),
+        "rain_nowcast_lead_minutes": KeyMeta(type="int", default="60"),
+        "rain_nowcast_renotify_minutes": KeyMeta(type="int", default="30"),
+        "rain_nowcast_threshold_mm": KeyMeta(type="float", default="0.1"),
+        "rain_nowcast_announce_ending": KeyMeta(type="bool", default="true"),
+        "blitz_collection_interval": KeyMeta(type="int", default="600000"),
         "rain_nowcast_cache_seconds": KeyMeta(type="int", default="300"),
         # Siblings of the documented rain_nowcast_* keys, read but not shown.
         "rain_nowcast_show_amount": KeyMeta(type="bool", default="true"),
@@ -264,6 +288,35 @@ SECTIONS: dict[str, SectionMeta] = {
         "dead_air_delay_seconds": KeyMeta(type="int", default="0"),
         "defer_to_human_greeting": KeyMeta(type="bool"),
         "levenshtein_distance": KeyMeta(type="int", default="0"),
+    }),
+    "Region_Warnings": SectionMeta(keys={
+        "enabled": KeyMeta(type="bool", default="false"),
+        "dry_run": KeyMeta(type="bool", default="true"),
+        "delivery": KeyMeta(default="dm"),
+        "channels": KeyMeta(),
+        "message": KeyMeta(),
+        "min_unscoped_messages": KeyMeta(type="int", default="3"),
+        "per_sender_cooldown_hours": KeyMeta(type="float", default="168"),
+        "mesh_cooldown_minutes": KeyMeta(type="float", default="30"),
+        "max_warnings_per_day": KeyMeta(type="int", default="6"),
+        "track_traffic": KeyMeta(type="bool", default="true"),
+        "flood_scope": KeyMeta(),
+    }),
+    "Repeater_Watch": SectionMeta(keys={
+        "enabled": KeyMeta(type="bool", default="false"),
+        "watch": KeyMeta(),
+        "watch_starred": KeyMeta(type="bool", default="false"),
+        "offline_after_hours": KeyMeta(type="float", default="24"),
+        "check_interval_minutes": KeyMeta(type="float", default="15"),
+        "notify_recovery": KeyMeta(type="bool", default="true"),
+        "channels": KeyMeta(),
+        "dm_recipients": KeyMeta(),
+        "flood_scope": KeyMeta(),
+        "offline_message": KeyMeta(),
+        "recovered_message": KeyMeta(),
+        "discord_webhook_urls": KeyMeta(),
+        "telegram_chat_ids": KeyMeta(),
+        "telegram_bot_token": KeyMeta(),
     }),
     "Announcements_Command": SectionMeta(dynamic_keys=True),
     "Alert_Command": SectionMeta(dynamic_keys=True),
