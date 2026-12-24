@@ -1786,8 +1786,9 @@ class CommandManager:
         """
         # Special handling for common help requests
         if command_name.lower() in ['commands', 'list', 'all']:
-            # User is asking for a list of commands, show general help
-            return self.get_general_help(message)
+            # User is asking for a list of commands. A DM gets all of it (send_dm splits it
+            # into as many messages as it needs); a channel gets the one-message list.
+            return self.get_general_help(message, full=message is not None and message.is_dm)
 
         requested_name = command_name.strip()
         command = self._find_help_command(requested_name)
@@ -1824,11 +1825,12 @@ class CommandManager:
     _HELP_PREFIX = "Bot Help: "
     _HELP_SUFFIX = " | More: 'help <command>'"
 
-    def get_general_help(self, message: MeshMessage | None = None) -> str:
+    def get_general_help(self, message: MeshMessage | None = None, *, full: bool = False) -> str:
         """Get general help text from config (LoRa-friendly compact format).
 
         When message is provided, only lists commands valid for the message's channel.
         Reserves space for the suffix so the message always ends with | More: 'help <command>'.
+        With ``full`` the list is not shortened to one message.
         """
         # Prefer keywords config if user has customized help
         if 'help' in self.keywords:
@@ -1838,7 +1840,7 @@ class CommandManager:
             help_command = self.commands['help']
             if hasattr(help_command, 'get_available_commands_list'):
                 max_list = None
-                if message and hasattr(help_command, 'get_max_message_length'):
+                if message and not full and hasattr(help_command, 'get_max_message_length'):
                     max_total = help_command.get_max_message_length(message)
                     max_list = max_total - len(self._HELP_PREFIX) - len(self._HELP_SUFFIX)
                 available_str = help_command.get_available_commands_list(message, max_length=max_list)

@@ -9,6 +9,7 @@ from unittest.mock import AsyncMock, MagicMock, Mock, patch
 import pytest
 
 from modules.command_manager import ChannelSendOutcome, CommandManager, InternetStatusCache
+from modules.commands.help_command import HelpCommand
 from modules.commands.reload_command import ReloadCommand
 from modules.commands.status_command import StatusCommand
 from modules.models import (
@@ -318,6 +319,30 @@ class TestCheckKeywords:
         assert any(trigger == "help" and "Network help" in response for trigger, response in matches)
         net_cmd.get_help_text.assert_called_once_with(message)
         assert message.content == "help net create"
+
+    @pytest.mark.parametrize("word", ["all", "list", "commands"])
+    def test_help_all_is_complete_in_dm_and_one_message_in_channel(self, cm_bot, word):
+        """Plain help and channel requests stay within one message; a DM can ask for the rest."""
+        cm_bot.db_manager.connection = Mock(side_effect=Exception("no stats"))
+        names = [f"command{i:02d}" for i in range(40)]
+        commands = {name: Mock(keywords=[name]) for name in names}
+        for name, command in commands.items():
+            command.name = name
+        manager = make_manager(cm_bot, commands=commands)
+        cm_bot.command_manager = manager
+        manager.commands["help"] = help_command = HelpCommand(cm_bot)
+        manager.plugin_loader.keyword_mappings = {}
+
+        def reply(content, **kwargs):
+            message = mock_message(content=content, **kwargs)
+            ((_, text),) = manager.check_keywords(message)
+            return text, help_command.get_max_message_length(message)
+
+        text, _ = reply(f"help {word}", is_dm=True)
+        assert text == f"Bot Help: {', '.join([*names, 'help'])} | More: 'help <command>'"
+        for text, limit in (reply("help", is_dm=True), reply(f"help {word}", channel="general")):
+            assert len(text) <= limit
+            assert " more) | More: 'help <command>'" in text
 
     def test_help_routing_preserves_exact_multiword_alias(self, cm_bot):
         dadjoke_cmd = MagicMock()

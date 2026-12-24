@@ -53,12 +53,14 @@ ping
 Show available commands or get detailed help for a specific command.
 
 **Usage:**
-- `help` - List all available commands
+- `help` - List available commands, most used first, in one message. Ends with `(N more)` when they do not all fit
+- `help all` (or `help list`, `help commands`) - In a DM, list every available command, over several messages if needed. In a channel, same as `help`
 - `help <command>` - Get detailed help for a specific command
 
 **Examples:**
 ```
 help
+help all
 help wx
 help repeater
 ```
