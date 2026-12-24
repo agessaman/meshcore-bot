@@ -10,7 +10,7 @@ from typing import (
     Optional,
 )
 
-from ..command_listing import available_commands, find_help_command, format_command_list
+from ..command_listing import available_commands, find_help_command, format_command_list, format_help_reply
 from ..models import MeshMessage
 from .base_command import BaseCommand, help_text_for
 
@@ -95,9 +95,11 @@ class HelpCommand(BaseCommand):
             else:
                 help_text = self.translate('commands.help.no_help')
             return self.translate('commands.help.specific', command=command_name, help_text=help_text)
-        else:
-            available = self.get_available_commands_list(message)
-            return self.translate('commands.help.unknown', command=command_name, available=available)
+        return format_help_reply(
+            lambda names: self.translate('commands.help.unknown', command=command_name, available=names),
+            lambda budget: self.get_available_commands_list(message, max_length=budget),
+            self.get_max_message_length(message) if message is not None else None,
+        )
 
     def get_general_help(self) -> str:
         """Get general help text.

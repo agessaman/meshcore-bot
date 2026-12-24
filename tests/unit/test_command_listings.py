@@ -23,6 +23,7 @@ from modules.commands.sports_command import SportsCommand
 from modules.commands.version_command import VersionCommand
 from modules.commands.wx_command import WxCommand
 from modules.core import MeshCoreBot
+from modules.i18n import Translator
 from tests.conftest import mock_message
 from tests.test_command_manager import make_manager
 
@@ -210,6 +211,65 @@ def test_fallback_without_help_plugin_never_lists_disabled_commands(bot):
     assert manager.get_general_help(message) == "Bot Help: cmd | More: 'help <command>'"
     assert manager.get_help_for_command("missing", message) == "commands.help.unknown available=cmd command=missing"
     assert "ping" not in manager.get_available_commands_list()
+
+
+@pytest.mark.parametrize("language", ["en", "ru"])
+@pytest.mark.parametrize("is_dm", [False, True])
+def test_unknown_help_reserves_translated_bytes_and_counts_only_visible_names(bot, language, is_dm):
+    bot.config["Ping_Command"] = {"enabled": "false"}
+    bot.translator = Translator(language, str(ROOT / "translations"), str(bot.bot_root / "translations"))
+    manager = _load(bot, PingCommand, AdvertCommand)
+    for i in range(30):
+        name = f"café{i:02d}"
+        manager.commands[name] = SimpleNamespace(name=name, keywords=[name])
+    message = mock_message("help ping", is_dm=is_dm)
+    ((_, text),) = manager.check_keywords(message)
+    assert len(text.encode()) <= manager.get_max_message_length(message)
+    assert text == manager.commands["help"].get_specific_help("ping", message)
+    header = bot.translator.translate("commands.help.unknown", command="ping", available="")
+    assert text.startswith(header)
+    shown, count = text[len(header):].split(" (")
+    visible = (["advert"] if is_dm else []) + [f"café{i:02d}" for i in range(30)] + ["cmd", "help"]
+    names = shown.split(", ")
+    assert names == visible[:len(names)]
+    assert count == f"{len(visible) - len(names)} more)"
+
+
+def test_long_unknown_request_cannot_force_a_second_channel_message(bot):
+    manager = _load(bot, PingCommand, AdvertCommand)
+    message = mock_message("help " + "é" * 68)
+    ((_, text),) = manager.check_keywords(message)
+    assert len(text.encode()) <= manager.get_max_message_length(message)
+    assert "ping" in text and "advert" not in text
+
+
+def test_unknown_command_name_is_literal_even_when_it_looks_like_a_placeholder(bot):
+    manager = _load(bot, PingCommand)
+    ((_, text),) = manager.check_keywords(mock_message("help {connection_info}"))
+    assert "{connection_info}" in text
+
+
+def test_help_still_expands_a_plugins_own_placeholders(bot):
+    manager = _load(bot, PingCommand)
+    manager.commands["ping"].get_help_text = Mock(return_value="Hi {sender}")
+    ((_, text),) = manager.check_keywords(mock_message("help ping"))
+    assert "Hi TestUser" in text
+
+
+def test_small_channel_budget_keeps_the_list_when_the_usage_hint_wont_fit(bot):
+    bot.config["Bot"]["bot_name"] = "é" * 64
+    manager = _load(bot, PingCommand, AdvertCommand)
+    message = mock_message("help all")
+    ((_, text),) = manager.check_keywords(message)
+    assert text == "cmd, help, ping"
+    assert len(text.encode()) <= manager.get_max_message_length(message)
+
+
+def test_unknown_help_without_visible_plugins_does_not_invent_suggestions(bot):
+    manager = _load(bot)
+    manager.commands.clear()
+    result = manager.get_help_for_command("unknown", mock_message("help unknown"))
+    assert result == "commands.help.unknown available= command=unknown"
 
 
 def test_filtered_count_and_utf8_size_when_replies_are_full(bot):

@@ -20,7 +20,13 @@ from typing import Any
 
 from meshcore import EventType
 
-from .command_listing import available_commands, find_help_command, format_command_list, standalone_keywords
+from .command_listing import (
+    available_commands,
+    find_help_command,
+    format_command_list,
+    format_help_reply,
+    standalone_keywords,
+)
 from .command_prefix import (
     load_command_prefix_settings,
     parse_command_prefixes,
@@ -938,20 +944,10 @@ class CommandManager:
                         if not self._is_channel_trigger_allowed('help', message):
                             break
 
-                    # Channel check passed, process help request
-                    if content_lower.startswith(help_keyword + ' '):
-                        command_name = content_lower[len(help_keyword):].strip()  # Remove help keyword prefix
-                        help_text = self.get_help_for_command(command_name, message)
-                        # Format the help response with message data (same as other keywords)
-                        help_text = self.format_keyword_response(help_text, message)
-                        matches.append(('help', help_text))
-                        return matches
-                    elif content_lower == help_keyword:
-                        help_text = self.get_general_help(message)
-                        # Format the help response with message data (same as other keywords)
-                        help_text = self.format_keyword_response(help_text, message)
-                        matches.append(('help', help_text))
-                        return matches
+                    command_name = content_lower[len(help_keyword):].strip()
+                    if command_name:
+                        return [('help', self.get_help_for_command(command_name, message))]
+                    return [('help', self.get_general_help(message))]
 
         # Check all loaded plugins for matches
         for command_name, command in self.commands.items():
@@ -1753,14 +1749,24 @@ class CommandManager:
         command = find_help_command(self, command_name, message)
         if command:
             help_text = help_text_for(command, message)
+            # Expand plugin templates before inserting the user's request. A
+            # literal name such as "{sender}" is never a keyword template.
+            if message is not None and "{" in help_text:
+                help_text = self.format_keyword_response(help_text, message)
             if hasattr(self.bot, 'translator'):
                 return self.bot.translator.translate('commands.help.specific', command=command_name, help_text=help_text)
             return f"Help {command_name}: {help_text}"
 
-        available_str = self._help_command_list(message)
-        if hasattr(self.bot, 'translator'):
-            return self.bot.translator.translate('commands.help.unknown', command=command_name, available=available_str)
-        return f"Unknown: {command_name}. Available: {available_str}. Try 'help' for command list."
+        def unknown(names: str) -> str:
+            if hasattr(self.bot, 'translator'):
+                return self.bot.translator.translate('commands.help.unknown', command=command_name, available=names)
+            return f"Unknown: {command_name}. Available: {names}. Try 'help' for command list."
+
+        return format_help_reply(
+            unknown,
+            lambda budget: self._help_command_list(message, budget),
+            self.get_max_message_length(message) if message is not None else None,
+        )
 
     # Prefix and suffix for general help (reserve space so suffix is never cut off)
     _HELP_PREFIX = "Bot Help: "
@@ -1776,15 +1782,19 @@ class CommandManager:
     def get_general_help(self, message: MeshMessage | None = None, *, full: bool = False) -> str:
         """Keep channel replies compact. Only an explicit DM request can span messages."""
         if "help" in self.keywords:
-            return self.keywords["help"]
-        max_list = None
+            template = self.keywords["help"]
+            return self.format_keyword_response(template, message) if message is not None else template
+        max_bytes = None
         # send_dm already splits long replies at UTF-8 boundaries.
         if message is not None and not (full and message.is_dm):
             help_command = self.commands.get("help")
             limit = getattr(help_command, "get_max_message_length", self.get_max_message_length)
-            max_list = limit(message) - len(self._HELP_PREFIX) - len(self._HELP_SUFFIX)
-        names = self._help_command_list(message, max_list)
-        return f"{self._HELP_PREFIX}{names}{self._HELP_SUFFIX}"
+            max_bytes = limit(message)
+        return format_help_reply(
+            lambda names: f"{self._HELP_PREFIX}{names}{self._HELP_SUFFIX}",
+            lambda budget: self._help_command_list(message, budget),
+            max_bytes,
+        )
 
     async def send_response(
         self,

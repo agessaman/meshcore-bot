@@ -1,8 +1,10 @@
 """Command discovery for help and cmd, independent of execution-time checks."""
 
+from collections.abc import Callable
 from typing import TYPE_CHECKING
 
 from .models import MeshMessage
+from .utils import truncate_to_bytes
 
 if TYPE_CHECKING:
     from .command_manager import CommandManager
@@ -105,3 +107,23 @@ def format_command_list(names: list[str], max_length: int | None = None) -> str:
     if with_count:
         return ", ".join(names[:with_count]) + f" ({len(names) - with_count} more)"
     return ", ".join(names[:fit])
+
+
+def format_help_reply(
+    render: Callable[[str], str], command_list: Callable[[int | None], str], max_bytes: int | None
+) -> str:
+    """Reserve space for the translated text around a list of whole command names."""
+    if max_bytes is None:
+        return render(command_list(None))
+
+    wrapper = render("")
+    remaining = max_bytes - len(wrapper.encode("utf-8"))
+    if remaining > 0:
+        names = command_list(remaining)
+        reply = render(names)
+        if names and len(reply.encode("utf-8")) <= max_bytes:
+            return reply
+
+    # A long request or a small channel budget can leave no room for a single
+    # name. Drop the surrounding text instead of sending extra radio packets.
+    return command_list(max_bytes) or truncate_to_bytes(wrapper, max_bytes)
