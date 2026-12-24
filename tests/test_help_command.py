@@ -123,6 +123,17 @@ class TestFormatCommandsListToLength:
         # Should contain "(N more)" suffix or be truncated
         assert len(result) <= 20 or "more" in result
 
+    def test_truncated_list_always_ends_with_count(self):
+        """The count must displace a name rather than be dropped when names fill the space."""
+        names = ["alpha", "beta", "gamma", "delta", "epsilon"]
+        for max_length in range(len("alpha (4 more)"), len(", ".join(names))):
+            result = self.cmd._format_commands_list_to_length(names, max_length=max_length)
+            listed, _, count = result.partition(" (")
+            shown = listed.split(", ")
+            assert len(result) <= max_length
+            assert shown == names[:len(shown)]
+            assert count == f"{len(names) - len(shown)} more)"
+
     def test_single_item(self):
         result = self.cmd._format_commands_list_to_length(["ping"])
         assert result == "ping"

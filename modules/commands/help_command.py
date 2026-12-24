@@ -273,25 +273,3 @@ class HelpCommand(BaseCommand):
                 if self._is_command_listed(name, cmd, message)
             ])
             return self._format_commands_list_to_length(command_names, max_length)
-
-    def _format_commands_list_to_length(
-        self, command_names: list, max_length: Optional[int] = None
-    ) -> str:
-        """Format command names as comma-separated list, optionally truncated to max_length."""
-        if not max_length or max_length <= 0:
-            return ', '.join(command_names)
-        result = []
-        current_length = 0
-        for name in command_names:
-            add_len = len(name) + (2 if result else 0)  # ", " before each after first
-            if current_length + add_len <= max_length:
-                result.append(name)
-                current_length += add_len
-            else:
-                remaining = len(command_names) - len(result)
-                if remaining > 0:
-                    suffix = f" ({remaining} more)"
-                    if current_length + len(suffix) <= max_length:
-                        return ', '.join(result) + suffix
-                break
-        return ', '.join(result)

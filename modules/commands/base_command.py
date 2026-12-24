@@ -445,6 +445,17 @@ class BaseCommand(ABC):
             return False
         return self._is_command_valid_for_channel(cmd_name, cmd_instance, message)
 
+    def _format_commands_list_to_length(self, command_names: list, max_length: Optional[int] = None) -> str:
+        """Comma-separated names; past ``max_length``, as many as fit together with a " (N more)" count."""
+        full = ', '.join(command_names)
+        if not max_length or max_length <= 0 or len(full) <= max_length:
+            return full
+        for kept in range(len(command_names) - 1, 0, -1):
+            text = f"{', '.join(command_names[:kept])} ({len(command_names) - kept} more)"
+            if len(text) <= max_length:
+                return text
+        return ''
+
     def _is_command_valid_for_channel(self, cmd_name: str, cmd_instance: Any, message: Optional[MeshMessage]) -> bool:
         """Whether another command may be offered in ``message``'s channel (for help/cmd listings)."""
         if message is None:

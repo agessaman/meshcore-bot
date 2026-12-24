@@ -196,5 +196,10 @@ class TestCmdCommand:
         assert "more)" in result
         # Should start with prefix
         assert result.startswith("Available commands: ")
+        assert result == "Available commands: longcommandname00, longcommandname01, longcommandname02 (22 more)"
+        # The count displaces a name when both do not fit
+        assert cmd._get_commands_list(max_length=80) == (
+            "Available commands: longcommandname00, longcommandname01 (23 more)"
+        )
         # Should NOT contain doubled numbers like "(5 5 more)"
         assert not re.search(r'\(\d+ \d+ more\)', result)

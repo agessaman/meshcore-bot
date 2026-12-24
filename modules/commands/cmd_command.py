@@ -116,36 +116,11 @@ class CmdCommand(BaseCommand):
         # Combine: priority first, then others
         command_names = prioritized + sorted(remaining)
 
-        # Build the list, respecting max_length if provided
         if max_length is None:
-            return ', '.join(command_names)
+            return self._format_commands_list_to_length(command_names)
 
-        # Build list within length limit
-        result: list[str] = []
         prefix = "Available commands: "
-        current_length = len(prefix)
-
-        for cmd in command_names:
-            # Calculate length if we add this command: ", cmd" or "cmd" (first one)
-            test_length = current_length + len(', ') + len(cmd) if result else current_length + len(cmd)
-
-            if test_length <= max_length:
-                if result:
-                    result.append(cmd)
-                    current_length += len(', ') + len(cmd)
-                else:
-                    result.append(cmd)
-                    current_length += len(cmd)
-            else:
-                # Can't fit this command, add count of remaining
-                remaining_count = len(command_names) - len(result)
-                if remaining_count > 0:
-                    suffix = f" ({remaining_count} more)"
-                    if current_length + len(suffix) <= max_length:
-                        result.append(suffix)
-                break
-
-        return prefix + ', '.join(result)
+        return prefix + self._format_commands_list_to_length(command_names, max(1, max_length - len(prefix)))
 
     async def execute(self, message: MeshMessage) -> bool:
         """Execute the cmd command.
