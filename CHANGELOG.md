@@ -10,6 +10,7 @@ semantic versioning.
 
 - `help` and `cmd` now omit disabled commands, automatic plugins and commands unavailable in the current channel. A shortened list shows how many commands remain. If an older config still shows a fixed reply, comment out `help` and `cmd` under `[Keywords]` and reload ([#441](https://github.com/agessaman/meshcore-bot/issues/441)).
 - New configs use generated command lists. The minimal example enables only its seven documented commands. `reload` and `channelpause` now honor their `enabled` settings and remain enabled by default.
+- The Plugins page now shows `hacker` as off when its setting is absent, matching the command's default ([#442](https://github.com/agessaman/meshcore-bot/pull/442)).
 
 ## [1.3.1] - 2026-12-16
 

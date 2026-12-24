@@ -412,6 +412,7 @@ class HackerCommand(BaseCommand):
                 'ifconfig', 'ip addr', 'uname -a']
     description = "Simulates hacking a supervillain's mainframe with hilarious error messages"
     category = "fun"
+    settings_enabled_default = False  # Match the opt-in default in __init__.
 
     # Documentation
     short_description = "Try Linux commands and get supervillain mainframe errors"
