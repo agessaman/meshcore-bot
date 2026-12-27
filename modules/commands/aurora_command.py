@@ -11,7 +11,8 @@ from typing import Optional
 from ..clients.noaa_aurora_client import NOAAAuroraClient
 from ..location import get_bot_lat_lon, get_companion_lat_lon
 from ..models import MeshMessage
-from ..utils import geocode_city_sync, geocode_zipcode_sync, get_config_timezone
+from ..reply_fit import byte_len, tighten
+from ..utils import geocode_city_sync, geocode_zipcode_sync, get_config_timezone, truncate_to_bytes
 from .base_command import BaseCommand
 
 
@@ -250,8 +251,9 @@ class AuroraCommand(BaseCommand):
             status=status,
         )
         max_len = self.get_max_message_length(message)
-        if len(response) > max_len:
-            response = response[: max_len - 3] + "..."
+        response = tighten(response, max_len)
+        if byte_len(response) > max_len:
+            response = truncate_to_bytes(response, max_len - 3).rstrip() + "..."
 
         await self.send_response(message, response)
         return True

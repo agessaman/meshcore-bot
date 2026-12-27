@@ -1,8 +1,8 @@
 """Length handling shared by the joke-style commands (joke, dadjoke).
 
 Both fetch a joke from an API, retry for a short one unless long jokes are
-allowed, and split a long one into two messages at a natural break. Lengths are
-counted in characters against a fixed limit, as these commands always have.
+allowed, and split a long one into two messages at a natural break. Callers pass
+``max_bytes``, the message budget; without it the limit is ``JOKE_CHAR_LIMIT`` characters.
 """
 
 from __future__ import annotations
@@ -15,6 +15,12 @@ JOKE_CHAR_LIMIT = 130
 MAX_FETCH_ATTEMPTS = 5
 
 
+def _fits(text: str, max_bytes: Optional[int]) -> bool:
+    if max_bytes is None:
+        return len(text) <= JOKE_CHAR_LIMIT
+    return len(text.encode("utf-8")) <= max_bytes
+
+
 async def fetch_fitting_joke(
     fetch: Callable[[], Awaitable[Optional[dict[str, Any]]]],
     format_joke: Callable[[dict[str, Any]], str],
@@ -22,8 +28,9 @@ async def fetch_fitting_joke(
     allow_long: bool,
     logger: Any,
     label: str,
+    max_bytes: Optional[int] = None,
 ) -> Optional[dict[str, Any]]:
-    """Fetch jokes until one fits ``JOKE_CHAR_LIMIT`` (or any, when long ones are allowed).
+    """Fetch jokes until one fits one message (or any, when long ones are allowed).
 
     Returns None when a fetch fails; after ``MAX_FETCH_ATTEMPTS`` long jokes,
     returns the last one anyway.
@@ -34,7 +41,7 @@ async def fetch_fitting_joke(
         if joke_data is None:
             return None
         joke_text = format_joke(joke_data)
-        if len(joke_text) <= JOKE_CHAR_LIMIT or allow_long:
+        if allow_long or _fits(joke_text, max_bytes):
             return joke_data
         logger.debug(f"{label.capitalize()} too long ({len(joke_text)} chars), fetching another...")
     logger.warning(f"Could not get short {label} after {MAX_FETCH_ATTEMPTS} attempts")
@@ -69,17 +76,18 @@ async def send_joke(
     split: Callable[[str], list[str]],
     *,
     pause_seconds: float = 0.0,
+    max_bytes: Optional[int] = None,
 ) -> None:
     """Send a joke, as two messages when it is long and splits cleanly.
 
     The per-user rate limit applies to the first message only. A joke that
     does not split into two parts within the limit goes out whole.
     """
-    if len(joke_text) <= JOKE_CHAR_LIMIT:
+    if _fits(joke_text, max_bytes):
         await send(message, joke_text)
         return
     parts = split(joke_text)
-    if len(parts) == 2 and len(parts[0]) <= JOKE_CHAR_LIMIT and len(parts[1]) <= JOKE_CHAR_LIMIT:
+    if len(parts) == 2 and all(_fits(part, max_bytes) for part in parts):
         await send(message, parts[0])
         if pause_seconds:
             await asyncio.sleep(pause_seconds)

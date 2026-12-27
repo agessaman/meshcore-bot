@@ -31,6 +31,10 @@ CHANNEL_FRAME_TEXT_LIMIT = 155
 # bytes reach it.
 CHANNEL_BODY_FLOOR = 32
 
+# Bot names above this many bytes get a warning: common replies start needing
+# their shorter wording to stay in one message.
+LONG_NAME_BYTES = 16
+
 
 def channel_body_limit(username: Optional[str]) -> int:
     """Global-scope body budget in UTF-8 bytes for a channel message from ``username``.

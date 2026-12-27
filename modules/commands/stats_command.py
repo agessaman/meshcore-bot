@@ -8,6 +8,7 @@ import time
 from typing import Any, Optional
 
 from ..models import MeshMessage
+from ..reply_fit import byte_len
 from .base_command import BaseCommand
 
 
@@ -605,13 +606,13 @@ class StatsCommand(BaseCommand):
                         # Full line: rank + sender + ": " + path (same as format template)
                         full_line = self.translate('commands.stats.paths.format', rank=i, sender=display_sender, path=path_str) + "\n"
                         # When a single path line would exceed the message limit, use synopsis (rank + sender + hop count only)
-                        if len(full_line) > max_length:
+                        if byte_len(full_line) > max_length:
                             new_line = self.translate('commands.stats.paths.synopsis', rank=i, sender=display_sender, hops=path_len) + "\n"
                         else:
                             new_line = full_line
 
                         # Check if adding this line would exceed the limit
-                        if len(response + new_line) > max_length:
+                        if byte_len(response + new_line) > max_length:
                             break
 
                         response += new_line
@@ -778,7 +779,7 @@ class StatsCommand(BaseCommand):
                                                      advert_text=advert_text) + "\n"
 
                         # Check if adding this line would exceed the limit
-                        if len(response + new_line.rstrip('\n')) > max_length:
+                        if byte_len(response + new_line.rstrip('\n')) > max_length:
                             break
 
                         response += new_line

@@ -49,6 +49,13 @@ class TestValidateConfig:
         assert results[0][0] == SEVERITY_ERROR
         assert "not found" in results[0][1]
 
+    def test_long_bot_name_warns_by_bytes(self, tmp_path):
+        path = tmp_path / "config.ini"
+        for name, warns in (("N" * 16, False), ("N" * 17, True), ("\U0001f47e" * 5, True)):
+            path.write_text(f"[Bot]\nbot_name = {name}\n", encoding="utf-8")
+            messages = [msg for sev, msg in validate_config(str(path)) if sev == SEVERITY_WARNING]
+            assert any("bot_name is" in msg for msg in messages) is warns
+
     def test_missing_required_sections(self, tmp_path):
         config = tmp_path / "config.ini"
         config.write_text("[Bot]\nbot_name = Test\n")

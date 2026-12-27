@@ -28,6 +28,7 @@ from ..models import (
     channel_body_limit,
     self_info_name,
 )
+from ..reply_fit import fit_reply
 from ..security_utils import validate_pubkey_format
 from ..utils import (
     format_elapsed_display,
@@ -804,6 +805,14 @@ class BaseCommand(ABC):
         except Exception as e:
             self.logger.error(f"Failed to send chunked response: {e}")
             return False
+
+    def fit_response(self, message: MeshMessage, *variants: str) -> str:
+        """Pick the first of *variants* (fullest first) that fits one message.
+
+        Use it when a reply has a shorter wording, so a long bot name or a
+        regional scope costs a header instead of a second message.
+        """
+        return fit_reply(variants, self.get_max_message_length(message))
 
     def get_max_message_length(self, message: MeshMessage) -> int:
         """Calculate the maximum payload size for the message body in UTF-8 bytes.

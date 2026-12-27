@@ -1398,6 +1398,23 @@
         });
     }
 
+    /** A dismissed split notice stays away until the bot has a different name. */
+    function initSplitNotice() {
+        const notice = el('split-notice');
+        if (!notice) return;
+        const key = 'dashboard.splitNoticeDismissed';
+        const name = notice.dataset.botName;
+        try {
+            if (localStorage.getItem(key) === name) {
+                notice.remove();
+                return;
+            }
+        } catch { /* storage blocked: the notice just comes back on reload */ }
+        notice.addEventListener('closed.bs.alert', () => {
+            try { localStorage.setItem(key, name); } catch { /* as above */ }
+        });
+    }
+
     // ── bootstrap ────────────────────────────────────────────────────────
 
     document.addEventListener('DOMContentLoaded', () => {
@@ -1407,6 +1424,7 @@
             loadConnectedClients();
         });
         initTooltips();
+        initSplitNotice();
     });
 
     window.addEventListener('beforeunload', () => {

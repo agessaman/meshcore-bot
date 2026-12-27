@@ -79,6 +79,7 @@ _LINK_PATTERN = re.compile(
 )
 
 from .plugin_loader import PluginLoader
+from .reply_fit import ReplySplitLog, byte_len, fit_reply, tighten
 from .security_utils import sanitize_name, validate_safe_path
 from .utils import check_internet_connectivity_async, decode_escape_sequences, format_keyword_response_with_placeholders
 
@@ -171,6 +172,7 @@ class CommandManager:
         self.logger = bot.logger
 
         # Load configuration
+        self._reply_splits = ReplySplitLog(getattr(bot, 'db_manager', None), self.logger)
         self.keywords = self.load_keywords()
         self.custom_syntax = self.load_custom_syntax()
         self.banned_users = self.load_banned_users()
@@ -856,6 +858,13 @@ class CommandManager:
         computed a smaller budget than commands size their output against would
         split replies that were already the right length.
         """
+        budget = channel_body_limit(self._channel_username())
+        if self.effective_channel_send_scope(channel=channel, scope=scope):
+            budget -= CHANNEL_REGIONAL_FLOOD_SCOPE_BODY_OVERHEAD
+        return budget
+
+    def _channel_username(self) -> str:
+        """The name the radio puts in front of channel messages, or "" when unknown."""
         username = ""
         try:
             self_info = getattr(getattr(self.bot, "meshcore", None), "self_info", None)
@@ -869,13 +878,7 @@ class CommandManager:
                 username = ""
         # A stubbed or misconfigured source can hand back a non-string; fall back to
         # the most conservative budget rather than raising inside the send path.
-        if not isinstance(username, str):
-            username = ""
-
-        budget = channel_body_limit(username)
-        if self.effective_channel_send_scope(channel=channel, scope=scope):
-            budget -= CHANNEL_REGIONAL_FLOOD_SCOPE_BODY_OVERHEAD
-        return budget
+        return username if isinstance(username, str) else ""
 
     def check_keywords(self, message: MeshMessage) -> list[tuple]:
         """Check message content for keywords and return matching responses.
@@ -1754,8 +1757,13 @@ class CommandManager:
             if message is not None and "{" in help_text:
                 help_text = self.format_keyword_response(help_text, message)
             if hasattr(self.bot, 'translator'):
-                return self.bot.translator.translate('commands.help.specific', command=command_name, help_text=help_text)
-            return f"Help {command_name}: {help_text}"
+                reply = self.bot.translator.translate('commands.help.specific', command=command_name, help_text=help_text)
+            else:
+                reply = f"Help {command_name}: {help_text}"
+            if message is None:
+                return reply
+            # The heading only repeats the request, so it goes before a second message does.
+            return fit_reply((reply, help_text), self.get_max_message_length(message))
 
         def unknown(names: str) -> str:
             if hasattr(self.bot, 'translator'):
@@ -1826,6 +1834,15 @@ class CommandManager:
                 message.capture_sink.append(content)
                 return True
 
+            # One incoming message should cost one outgoing message where it can.
+            budget = (
+                DM_BODY_LIMIT if message.is_dm
+                else self.channel_body_budget(
+                    channel=message.channel or "", scope=getattr(message, 'reply_scope', None)
+                )
+            )
+            content = tighten(content, budget)
+
             # Store the response content for web viewer capture
             if hasattr(self, '_last_response'):
                 self._last_response = content
@@ -1842,7 +1859,7 @@ class CommandManager:
                     rate_limit_key=rate_limit_key,
                 )
             else:
-                return await self.send_channel_message(
+                sent = await self.send_channel_message(
                     message.channel or "",
                     content,
                     command_id,
@@ -1850,9 +1867,24 @@ class CommandManager:
                     rate_limit_key=rate_limit_key,
                     scope=getattr(message, 'reply_scope', None),
                 )
+                if sent and byte_len(content) > budget:
+                    self._record_reply_split(message, byte_len(content), budget)
+                return sent
         except Exception as e:
             self.logger.error(f"Failed to send response: {e}")
             return False
+
+    def _record_reply_split(self, message: MeshMessage, body_bytes: int, budget: int) -> None:
+        """Note a channel reply that split, for the web viewer's bot-name notice."""
+        name = self._channel_username()
+        if not name:
+            return
+        self._reply_splits.record(
+            body_bytes=body_bytes, budget=budget, name=name,
+            regional=self.effective_channel_send_scope(
+                channel=message.channel or "", scope=getattr(message, 'reply_scope', None)
+            ) is not None,
+        )
 
     @staticmethod
     def split_text_into_chunks(text: str, max_len: int) -> list[str]:

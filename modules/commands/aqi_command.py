@@ -163,7 +163,7 @@ class AqiCommand(BaseCommand):
         # Support formats: "aqi seattle", "aqi paris, tx", "aqi 47.6,-122.3", "air everett", "aqi help"
         parts = content.split()
         if len(parts) < 2:
-            await self.send_response(message, "Usage: aqi <city|neighborhood|city country|lat,lon> - Example: aqi seattle, aqi greenwood, aqi vancouver canada, or aqi 47.6,-122.3")
+            await self.send_response(message, "Usage: aqi <city|neighborhood|city country|lat,lon>. Ex: aqi seattle, aqi vancouver canada")
             return True
 
         # Check for help command

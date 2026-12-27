@@ -68,7 +68,13 @@ from modules.ini_writer import (
 )
 from modules.maintenance import MaintenanceRunner
 from modules.managed_keys import ManagedKeyError
-from modules.models import CHANNEL_REGIONAL_FLOOD_SCOPE_BODY_OVERHEAD, channel_body_limit
+from modules.models import (
+    CHANNEL_FRAME_TEXT_LIMIT,
+    CHANNEL_REGIONAL_FLOOD_SCOPE_BODY_OVERHEAD,
+    LONG_NAME_BYTES,
+    channel_body_limit,
+)
+from modules.reply_fit import SPLIT_LOG_KEY, load_splits, split_notice
 from modules.scheduled_message_admin import (
     SECTION as SCHEDULED_MESSAGES_SECTION,
 )
@@ -683,6 +689,26 @@ class BotDataViewer(DashboardSnapshotMixin, LiveStreamMixin, SocketClientsMixin,
                     'is_admin': False,
                 }
 
+    def _managed_bot_name(self) -> str:
+        """``[Bot] bot_name`` when the bot writes it to the radio at startup, else ""."""
+        if not self.config:
+            return ''
+        name = (self.config.get('Bot', 'bot_name', fallback='') or '').strip()
+        try:
+            managed = self.config.getboolean('Bot', 'auto_update_device_name', fallback=True)
+        except ValueError:
+            managed = True
+        return name if managed else ''
+
+    def _reply_split_notice(self) -> dict[str, Any] | None:
+        """Dashboard notice about replies a shorter bot name would have kept whole."""
+        try:
+            entries = load_splits(self.db_manager.get_metadata(SPLIT_LOG_KEY))
+            return split_notice(entries, current_name=self._managed_bot_name() or None)
+        except Exception as e:
+            self.logger.debug(f"Could not build split reply notice: {e}")
+            return None
+
     def _init_databases(self):
         """Initialize database connections"""
         try:
@@ -1194,6 +1220,8 @@ class BotDataViewer(DashboardSnapshotMixin, LiveStreamMixin, SocketClientsMixin,
                 database_size = os.path.getsize(self.db_path)
             return render_template(
                 'index.html',
+                split_notice=self._reply_split_notice(),
+                name_managed=bool(self._managed_bot_name()),
                 dashboard_boot={
                     'database_size': database_size,
                     'snapshot_interval_seconds': self.dashboard_snapshot_interval,
@@ -1263,20 +1291,16 @@ class BotDataViewer(DashboardSnapshotMixin, LiveStreamMixin, SocketClientsMixin,
             """
             auto_manage = 'false'
             bot_name = ''
-            name_managed = False
             if self.config:
                 auto_manage = self.config.get('Bot', 'auto_manage_contacts', fallback='device').lower()
                 bot_name = (self.config.get('Bot', 'bot_name', fallback='') or '').strip()
-                try:
-                    auto_update_name = self.config.getboolean('Bot', 'auto_update_device_name', fallback=True)
-                except ValueError:
-                    auto_update_name = True
-                name_managed = bool(bot_name) and auto_update_name
             return render_template(
                 'radio.html',
                 auto_manage_contacts=auto_manage,
-                device_name_managed=name_managed,
+                device_name_managed=bool(self._managed_bot_name()),
                 bot_name=bot_name,
+                channel_frame_limit=CHANNEL_FRAME_TEXT_LIMIT,
+                long_name_bytes=LONG_NAME_BYTES,
             )
 
         @self.app.route('/config')

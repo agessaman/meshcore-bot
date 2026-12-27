@@ -9,9 +9,14 @@ semantic versioning.
 ### Changed
 
 - Send `help all`, `help list` or `help commands` in a DM to get every available command, split across messages when needed. In channels these requests still return one short list. Thanks to @TheRealHaoLiu for [#442](https://github.com/agessaman/meshcore-bot/pull/442).
+- Command replies that run slightly over one message now drop spare spaces, blank lines or a leading emoji before splitting. `hfcond`, `solar`, `sun`, `moon`, `satpass` and command help also have a shorter form for long bot names and regional scopes.
+- The Radio page shows how many bytes the node name takes from every channel message and warns above 16. `--validate-config` gives the same warning.
+- The dashboard tells admins when three or more replies in a week split by a margin a shorter bot name would have covered, and how short the name needs to be.
 
 ### Fixed
 
+- `alert`, `sports`, `joke`, `dadjoke`, `solarforecast` and `channels` size replies to the bot's real message budget instead of a fixed 130 characters. `airplanes`, `aurora` and `stats` count bytes instead of characters. Accents and emoji no longer push these replies into a second message.
+- `alert` shows the first incident, cut short if necessary, instead of a bare 🚨 when it doesn't fit beside the remaining count.
 - `help` and `cmd` now omit disabled commands, automatic plugins and commands unavailable in the current channel. A shortened list shows how many commands remain. If an older config still shows a fixed reply, comment out `help` and `cmd` under `[Keywords]` and reload ([#441](https://github.com/agessaman/meshcore-bot/issues/441)).
 - New configs use generated command lists. The minimal example enables only its seven documented commands. `reload` and `channelpause` now honor their `enabled` settings and remain enabled by default.
 - The Plugins page now shows `hacker` as off when its setting is absent, matching the command's default ([#442](https://github.com/agessaman/meshcore-bot/pull/442)).

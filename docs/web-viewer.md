@@ -307,7 +307,8 @@ Rows replayed from the database when the page opens sit under "Heard before you 
   - *Identity & Adverts*: node name, advertised latitude/longitude, advert
     location policy, and buttons to send a zero-hop or flood advert. The name
     field is locked when the bot manages it (`[Bot] bot_name` with
-    `auto_update_device_name` on)
+    `auto_update_device_name` on). A note under it shows how many bytes the
+    name takes from every channel message and turns into a warning above 16
   - *Mesh Behavior*: extra ACK count and telemetry permissions
     (base/location/environment, each deny / per-contact flags / allow all).
     New-contact handling is shown read-only — it is owned by

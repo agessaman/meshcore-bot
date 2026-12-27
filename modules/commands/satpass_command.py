@@ -95,7 +95,7 @@ class SatpassCommand(BaseCommand):
 
             # Send response
             response = self.translate('commands.satpass.header', pass_info=pass_info)
-            await self.send_response(message, response)
+            await self.send_response(message, self.fit_response(message, response, pass_info))
             return True
 
         except Exception as e:
