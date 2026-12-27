@@ -14,8 +14,9 @@ import requests
 
 from ..location import get_bot_lat_lon, latest_contact_position_rows
 from ..models import MeshMessage
+from ..reply_fit import byte_len
 from ..security_utils import sanitize_name
-from ..utils import calculate_distance
+from ..utils import calculate_distance, truncate_to_bytes
 from .base_command import BaseCommand
 
 DEFAULT_API_URL = "https://api.adsb.lol/v2/"
@@ -592,8 +593,8 @@ class AirplanesCommand(BaseCommand):
         response = f"{' '.join(response_parts)}: {main_info}"
 
         # Truncate if too long (shouldn't happen, but safety check)
-        if len(response) > max_length:
-            response = response[:max_length-3] + "..."
+        if byte_len(response) > max_length:
+            response = truncate_to_bytes(response, max_length - 3).rstrip() + "..."
 
         return response
 
@@ -642,7 +643,7 @@ class AirplanesCommand(BaseCommand):
         fitted_lines: list[str] = []
         used = 0
         for line in lines:
-            line_len = len(line)
+            line_len = byte_len(line)
             projected = line_len if not fitted_lines else used + 1 + line_len
             if projected > max_length:
                 break
@@ -652,7 +653,7 @@ class AirplanesCommand(BaseCommand):
         if not fitted_lines:
             # Fall back to a hard-truncated first line for pathological edge cases.
             first = lines[0] if lines else ""
-            return first[: max(0, max_length - 3)].rstrip() + "..." if len(first) > max_length else first
+            return truncate_to_bytes(first, max_length - 3).rstrip() + "..." if byte_len(first) > max_length else first
 
         omitted = len(lines) - len(fitted_lines)
         if omitted > 0:

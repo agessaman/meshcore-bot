@@ -39,6 +39,23 @@
     </span>
 </div>
 
+{# Admins only: anonymous visitors cannot rename the bot. #}
+{% if split_notice and (not auth_enabled or is_admin) %}
+<div class="alert alert-warning alert-dismissible mb-3" id="split-notice" role="status"
+     data-bot-name="{{ split_notice.name }}">
+    <strong>{{ split_notice.count }} replies split into an extra message in the last 7 days.</strong>
+    Each was at most {{ split_notice.max_overflow }} byte{{ '' if split_notice.max_overflow == 1 else 's' }} too long.
+    The name {{ split_notice.name }} takes {{ split_notice.name_bytes }} bytes of every channel message;
+    {{ split_notice.suggested_bytes }} or fewer would have kept them whole.
+    {% if name_managed %}
+    Change <code>bot_name</code> under <code>[Bot]</code> in config.ini, then restart the bot.
+    {% else %}
+    <a class="alert-link" href="{{ url_for('radio') }}">Change the node name</a>
+    {% endif %}
+    <button type="button" class="btn-close" data-bs-dismiss="alert" aria-label="Dismiss"></button>
+</div>
+{% endif %}
+
 <!-- First run: replaces the grid until the station has heard anything at all -->
 <section class="first-run" id="first-run" aria-labelledby="first-run-title"
          data-bot-name="{{ bot_name|default('The bot') }}" hidden>

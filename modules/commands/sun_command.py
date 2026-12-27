@@ -56,7 +56,11 @@ class SunCommand(BaseCommand):
 
             # Send response using unified method
             response = self.translate('commands.sun.response', info=sun_info)
-            return await self.send_response(message, response)
+            # Without the header, then without the sun's current position.
+            times = "\n".join(
+                line for line in sun_info.split("\n") if not line.startswith(("Azimuth", "Altitude"))
+            )
+            return await self.send_response(message, self.fit_response(message, response, sun_info, times))
 
         except Exception as e:
             error_msg = self.translate('commands.sun.error', error=str(e))

@@ -90,7 +90,8 @@ command_min_interval_ms = 30
 # Default 300.
 channel_fetch_interval_ms = 300
 [Bot]
-# Bot name for identification and logging
+# Bot name for identification and logging. It is sent with every channel message,
+# so a long name leaves less room for replies. 16 bytes or fewer works best.
 bot_name = MeshCoreBot
 
 # Uncomment ONLY if you intentionally want to run this bot on the shared Public channel.

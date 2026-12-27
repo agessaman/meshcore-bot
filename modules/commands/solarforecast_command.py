@@ -14,6 +14,7 @@ import requests
 
 from ..location import repeater_by_name_rows
 from ..models import MeshMessage
+from ..reply_fit import byte_len
 from ..security_utils import sanitize_name
 from ..utils import (
     abbreviate_location,
@@ -466,7 +467,6 @@ class SolarforecastCommand(BaseCommand):
             if result.get('rate_limited'):
                 return self.translate('commands.solarforecast.rate_limit')
 
-            # Format output to fit 130 characters
             return self._format_forecast(result, panel_watts, location_name, lat, lon)
 
         except Exception as e:
@@ -630,7 +630,7 @@ class SolarforecastCommand(BaseCommand):
 
     def _format_forecast(self, result: dict, panel_watts: float, location_name: str = "",
                         lat: float = None, lon: float = None) -> str:
-        """Format forecast data to fit 130 characters with user-friendly labels"""
+        """Format forecast data with user-friendly labels, one line per day group"""
         watt_hours_day = result.get('watt_hours_day', {})
 
         if not watt_hours_day:
@@ -792,8 +792,8 @@ class SolarforecastCommand(BaseCommand):
 
         lines = forecast_text.split('\n')
 
-        # If single line and under 130 chars, send as-is
-        if len(lines) == 1 and len(forecast_text) <= 130:
+        max_length = self.get_max_message_length(message)
+        if byte_len(forecast_text) <= max_length:
             await self.send_response(message, forecast_text)
             return
 
@@ -802,10 +802,10 @@ class SolarforecastCommand(BaseCommand):
         message_count = 0
 
         for i, line in enumerate(lines):
-            # Check if adding this line would exceed 130 characters
+            # Check if adding this line would exceed the message budget
             test_message = current_message + "\n" + line if current_message else line
 
-            if len(test_message) > 130:
+            if byte_len(test_message) > max_length:
                 # Send current message and start new one
                 if current_message:
                     # Per-user rate limit applies only to first message (trigger); skip for continuations

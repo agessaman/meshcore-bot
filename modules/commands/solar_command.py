@@ -59,7 +59,7 @@ class SolarCommand(BaseCommand):
             response = self.translate('commands.solar.response', info=solar_info)
 
             # Use the unified send_response method
-            return await self.send_response(message, response)
+            return await self.send_response(message, self.fit_response(message, response, solar_info))
 
 
         except Exception as e:

@@ -219,7 +219,10 @@
                         <div class="col-md-3">
                             <label class="form-label" for="nodeName">Node Name</label>
                             <input type="text" class="form-control" id="nodeName" maxlength="32"
-                                placeholder="e.g. MyBot"{% if device_name_managed %} disabled{% endif %}>
+                                placeholder="e.g. MyBot" aria-describedby="nodeNameBudget"
+                                data-managed-name="{{ bot_name if device_name_managed else '' }}"
+                                data-frame-limit="{{ channel_frame_limit }}"
+                                data-long-name="{{ long_name_bytes }}"{% if device_name_managed %} disabled{% endif %}>
                             {% if device_name_managed %}
                             <small class="form-text text-muted">
                                 Managed by <code>[Bot] bot_name</code> in config.ini —
@@ -228,6 +231,7 @@
                             {% else %}
                             <small class="form-text text-muted">Advertised name (max 32 bytes).</small>
                             {% endif %}
+                            <small class="form-text d-block" id="nodeNameBudget" aria-live="polite"></small>
                         </div>
                         <div class="col-md-2">
                             <label class="form-label" for="nodeLat">Latitude</label>
@@ -1423,7 +1427,30 @@ class RadioManager {
         el.style.display = 'block';
     }
 
+    /** Every channel message carries the name, so show what it leaves for the reply. */
+    updateNameBudget() {
+        const input = document.getElementById('nodeName');
+        const note = document.getElementById('nodeNameBudget');
+        const name = (input.dataset.managedName || input.value).trim();
+        const bytes = new TextEncoder().encode(name).length;
+        const long = bytes > Number(input.dataset.longName);
+        note.classList.toggle('text-warning', long);
+        note.classList.toggle('text-muted', !long);
+        if (!bytes) {
+            note.textContent = '';
+            return;
+        }
+        const left = Number(input.dataset.frameLimit) - bytes - 2;
+        note.textContent = `Uses ${bytes} bytes of every channel message, leaving ${left} for the reply.`;
+        if (long) {
+            note.textContent += ` Names over ${input.dataset.longName} bytes shorten some replies`
+                + ' or split them into a second message.';
+        }
+    }
+
     setupNodeSettingsHandlers() {
+        document.getElementById('nodeName').addEventListener('input', () => this.updateNameBudget());
+        this.updateNameBudget();
         document.getElementById('readNodeSettingsBtn').addEventListener('click', () => {
             this.readRadioParams();
             this.readFirmwareConfig();
@@ -1498,7 +1525,10 @@ class RadioManager {
     }
 
     fillNodeSettingsForm(params) {
-        if (params.name != null) document.getElementById('nodeName').value = params.name;
+        if (params.name != null) {
+            document.getElementById('nodeName').value = params.name;
+            this.updateNameBudget();
+        }
         if (params.adv_lat != null) document.getElementById('nodeLat').value = params.adv_lat;
         if (params.adv_lon != null) document.getElementById('nodeLon').value = params.adv_lon;
         if (params.adv_loc_policy != null) document.getElementById('nodeAdvLocPolicy').value = String(params.adv_loc_policy);
