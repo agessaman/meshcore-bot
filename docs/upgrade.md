@@ -4,6 +4,14 @@ This document describes changes that may affect users upgrading from previous ve
 
 For the full release history, see [CHANGELOG.md](https://github.com/agessaman/meshcore-bot/blob/main/CHANGELOG.md).
 
+## Upgrading from v1.3.1 to v1.3.2
+
+v1.3.2 is a bug-fix release with no new configuration keys and no database migrations. Back up `config.ini`, `local/` and the bot database before upgrading, then use the normal installer or container update path.
+
+- **Generated `help` and `cmd` lists.** Both now list only commands that are enabled and usable where they were asked for. If yours still sends a fixed reply from an older starter config, comment out `help` and `cmd` under `[Keywords]` and reload.
+- **`reload` and `channelpause` honor `enabled`.** Both stay on by default. If you set `enabled = false` for either one earlier, it now takes effect.
+- **Shorter replies with long bot names.** Some replies drop a header or leading emoji when the full text would need a second message. A `bot_name` of 16 bytes or fewer leaves room for nearly all of them.
+
 ## Upgrading from v1.3.0 to v1.3.1
 
 v1.3.1 is a bug-fix release with no configuration changes. Back up `config.ini`, `local/` and the bot database before upgrading, then use the normal installer or container update path.
