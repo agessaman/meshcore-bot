@@ -13,6 +13,8 @@ import pytest
 
 from modules.core import MeshCoreBot
 from modules.i18n import Translator
+from modules.radio_link import RecoveryPhase
+from modules.radio_offline import SendPhase
 
 # ---------------------------------------------------------------------------
 # Helpers
@@ -701,7 +703,7 @@ class TestTransportReconnect:
 
     def test_schedule_skips_when_already_in_progress(self, tmp_path):
         bot = self._make_bot(tmp_path)
-        bot._transport_reconnect_in_progress = True
+        bot._recovery_phase = RecoveryPhase.QUEUED
         asyncio.run(bot._schedule_transport_reconnect("tcp_disconnect"))
         assert bot._transport_reconnect_in_progress is True
 
@@ -721,15 +723,142 @@ class TestTransportReconnect:
         mock_meta.assert_called_once_with(False)
         mock_create_task.assert_called_once()
 
-    def test_run_transport_reconnect_clears_in_progress_on_failure(self, tmp_path):
+    async def test_cancel_before_start_allows_another_reconnect(self, tmp_path):
         bot = self._make_bot(tmp_path)
-        bot._transport_reconnect_in_progress = True
+        bot._attempt_reconnect = AsyncMock(return_value=True)
+        await bot._schedule_transport_reconnect("tcp_disconnect")
+        task = bot._transport_reconnect_task
+        assert task is not None
+        with patch.object(asyncio.get_running_loop(), "call_exception_handler") as callback_error:
+            task.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await task
+            callback_error.assert_not_called()
+        bot._attempt_reconnect.assert_not_awaited()
+        assert bot._recovery_phase is RecoveryPhase.IDLE
+        assert bot._transport_reconnect_task is None
+
+        await bot._schedule_transport_reconnect("tcp_disconnect")
+        retry = bot._transport_reconnect_task
+        assert retry is not None and retry is not task
+        await retry
+        bot._attempt_reconnect.assert_awaited_once()
+        assert bot._transport_reconnect_task is None
+        assert bot._recovery_phase is RecoveryPhase.IDLE
+
+    @pytest.mark.parametrize("reason", ["shutdown", "replacement"])
+    async def test_queued_reconnect_becomes_obsolete(self, tmp_path, reason):
+        bot = self._make_bot(tmp_path)
+        bot.meshcore = MagicMock()
+        bot._attempt_reconnect = AsyncMock(return_value=True)
+        await bot._schedule_transport_reconnect("tcp_disconnect")
+        task = bot._transport_reconnect_task
+        if reason == "shutdown":
+            bot._shutdown_event.set()
+        else:
+            bot.meshcore = MagicMock(is_connected=True)
+
+        await task
+        bot._attempt_reconnect.assert_not_awaited()
+        assert bot._transport_reconnect_task is None
+        assert bot._recovery_phase is RecoveryPhase.IDLE
+
+    async def test_shutdown_during_reconnect_is_not_reported_as_failure(self, tmp_path):
+        bot = self._make_bot(tmp_path)
+
+        async def stop_during_attempt():
+            bot._shutdown_event.set()
+            return False
+
+        bot._attempt_reconnect = stop_during_attempt
+        with patch.object(bot.logger, "error") as error:
+            await bot._schedule_transport_reconnect("tcp_disconnect")
+            await bot._transport_reconnect_task
+        error.assert_not_called()
+        assert bot._recovery_phase is RecoveryPhase.IDLE
+
+    async def test_reconnect_failure_is_retrieved_and_logged(self, tmp_path):
+        bot = self._make_bot(tmp_path)
+        failure = RuntimeError("connection failed")
+        bot._attempt_reconnect = AsyncMock(side_effect=failure)
+        await bot._schedule_transport_reconnect("tcp_disconnect")
+        task = bot._transport_reconnect_task
+        assert task is not None
+        with patch.object(bot.logger, "error") as error:
+            await asyncio.wait({task})
+        error.assert_called_once_with("Transport reconnect failed: %s", failure, exc_info=failure)
+        assert bot._transport_reconnect_task is None
+        assert bot._recovery_phase is RecoveryPhase.IDLE
+
+    async def test_old_reconnect_callback_preserves_new_reconnect(self, tmp_path):
+        bot = self._make_bot(tmp_path)
+        bot._attempt_reconnect = AsyncMock(return_value=True)
+        await bot._schedule_transport_reconnect("tcp_disconnect")
+        old = bot._transport_reconnect_task
+        assert old is not None
+        await old
+
+        await bot._schedule_transport_reconnect("tcp_disconnect")
+        current = bot._transport_reconnect_task
+        assert current is not None
+        bot._release_transport_reconnect(old)
+        assert bot._transport_reconnect_task is current
+        assert bot._recovery_phase is RecoveryPhase.QUEUED
+        await current
+
+    async def test_bot_holds_running_reconnect_task(self, tmp_path):
+        bot = self._make_bot(tmp_path)
+
+        async def attempt():
+            assert bot._transport_reconnect_task is asyncio.current_task()
+            return True
+
+        bot._attempt_reconnect = attempt
+        await bot._schedule_transport_reconnect("tcp_disconnect")
+        task = bot._transport_reconnect_task
+        assert task is not None and not task.done()
+        await task
+        assert bot._transport_reconnect_task is None
+
+    async def test_stop_during_stale_disconnect_prevents_reopening(self, tmp_path):
+        bot = self._make_bot(tmp_path)
+        bot.meshcore = MagicMock()
+        bot.meshcore.disconnect = AsyncMock(side_effect=bot._shutdown_event.set)
+        bot.connect = AsyncMock()
+        assert not await bot._attempt_reconnect()
+        bot.connect.assert_not_awaited()
+        assert bot._recovery_phase is RecoveryPhase.IDLE
+
+    async def test_cancel_during_backoff_releases_recovery(self, tmp_path):
+        bot = self._make_bot(tmp_path)
+        bot.meshcore = None
+
+        async def fail_connect():
+            assert bot._recovery_phase is RecoveryPhase.CONNECTING
+            return False
+
+        async def cancel(delay):
+            assert bot._recovery_phase is RecoveryPhase.BACKOFF
+            raise asyncio.CancelledError
+
+        bot.connect = fail_connect
+        with patch("modules.radio_link.asyncio.sleep", cancel):
+            with pytest.raises(asyncio.CancelledError):
+                await bot._attempt_reconnect()
+        assert bot._recovery_phase is RecoveryPhase.IDLE
+        assert not bot.keep_running
+
+    async def test_run_transport_reconnect_clears_in_progress_on_failure(self, tmp_path):
+        bot = self._make_bot(tmp_path)
 
         async def fake_attempt():
             return False
 
         bot._attempt_reconnect = fake_attempt
-        asyncio.run(bot._run_transport_reconnect())
+        await bot._schedule_transport_reconnect("tcp_disconnect")
+        task = bot._transport_reconnect_task
+        assert task is not None
+        await task
         assert bot._transport_reconnect_in_progress is False
         assert bot.connected is False
 
@@ -787,12 +916,10 @@ class TestTransportReconnect:
         running_svc.on_transport_reconnected.assert_awaited_once()
         stopped_svc.on_transport_reconnected.assert_not_awaited()
 
-    def test_keep_running_through_transport_reconnect(self, tmp_path):
+    async def test_keep_running_through_transport_reconnect(self, tmp_path):
         """A reconnect clears connected; the main loop and scheduler must not treat that as a stop."""
         bot = self._make_bot(tmp_path, connection_type="tcp")
         bot.meshcore = None
-        # _schedule_transport_reconnect sets this before handing off to the task
-        bot._transport_reconnect_in_progress = True
         seen_during_connect = []
 
         async def fake_connect():
@@ -801,28 +928,33 @@ class TestTransportReconnect:
             return True
 
         bot.connect = fake_connect
-        asyncio.run(bot._run_transport_reconnect())
+        await bot._schedule_transport_reconnect("tcp_disconnect")
+        task = bot._transport_reconnect_task
+        assert task is not None
+        await task
 
         assert seen_during_connect == [(False, True)]
         assert bot._transport_reconnect_in_progress is False
         assert bot.keep_running is True
 
-    def test_keep_running_false_after_reconnect_gives_up(self, tmp_path):
+    async def test_keep_running_false_after_reconnect_gives_up(self, tmp_path):
         bot = self._make_bot(tmp_path)
-        bot._transport_reconnect_in_progress = True
 
         async def fake_attempt():
             bot.connected = False
             return False
 
         bot._attempt_reconnect = fake_attempt
-        asyncio.run(bot._run_transport_reconnect())
+        await bot._schedule_transport_reconnect("tcp_disconnect")
+        task = bot._transport_reconnect_task
+        assert task is not None
+        await task
         assert bot.keep_running is False
 
     def test_keep_running_false_on_shutdown_mid_reconnect(self, tmp_path):
         bot = self._make_bot(tmp_path)
         bot.connected = False
-        bot._transport_reconnect_in_progress = True
+        bot._recovery_phase = RecoveryPhase.QUEUED
         assert bot.keep_running is True
         bot._shutdown_event.set()
         assert bot.keep_running is False
@@ -1086,8 +1218,7 @@ class TestRadioOfflineState:
 
     def test_record_send_success_clears_offline_flag(self, tmp_path):
         bot = self._make_bot(tmp_path)
-        bot._radio_offline = True
-        bot._radio_offline_trial = 'in_flight'
+        bot._send_phase = SendPhase.IN_FLIGHT
         bot._radio_offline_trial_id = 1
         bot._send_consecutive_failures = 5
         bot._record_send_success(1)
@@ -1096,7 +1227,7 @@ class TestRadioOfflineState:
 
     def test_success_of_a_send_that_was_not_the_trial_leaves_the_outage(self, tmp_path):
         bot = self._make_bot(tmp_path)
-        bot._radio_offline = True
+        bot._send_phase = SendPhase.BLOCKED
         bot._record_send_success()
         assert bot.is_radio_offline is True
 
@@ -1200,6 +1331,18 @@ class TestRadioOfflineRecovery:
             loop.close()
         return seen
 
+    def test_obsolete_trial_cannot_change_new_failure_count(self, tmp_path):
+        bot = self._offline_bot(tmp_path)
+        self._probe_ok(bot)
+        allowed, trial = bot._admit_measured_send()
+        assert allowed and trial
+        bot._clear_radio_offline_state()
+        bot._record_send_failure(trial=trial)
+        assert bot._send_consecutive_failures == 0
+        bot._record_send_failure()
+        bot._record_send_success(trial=trial)
+        assert bot._send_consecutive_failures == 1
+
     def test_probe_arms_one_trial_and_ordinary_sends_stay_suppressed(self, tmp_path):
         bot = self._offline_bot(tmp_path)
         self._probe_ok(bot)
@@ -1255,7 +1398,7 @@ class TestRadioOfflineRecovery:
         self._probe_ok(bot)
         self._scheduled_send(bot, False)
         assert bot.is_radio_offline is True
-        assert bot._radio_offline_trial is None
+        assert bot._send_phase is SendPhase.BLOCKED
         assert bot.db_manager.get_metadata('bot.radio_offline') == 'true'
         assert len(self.alerts) == 1
 
@@ -1292,7 +1435,7 @@ class TestRadioOfflineRecovery:
             self._probe_ok(bot)
             self._scheduled_send(bot, asyncio.TimeoutError())
             assert bot.is_radio_offline is True
-            assert bot._radio_offline_trial is None
+            assert bot._send_phase is SendPhase.BLOCKED
             assert bot._admit_measured_send() == (False, False)
         assert len(self.alerts) == 1  # only the one sent when the outage began
 
@@ -1402,7 +1545,7 @@ class TestRadioOfflineRecovery:
             scheduler.send_interval_advert()
         # The scheduled message's loss of the loop is inconclusive and re-arms;
         # the advert treats it as a failure, ending the trial until the next probe.
-        assert bot._radio_offline_trial is None
+        assert bot._send_phase is SendPhase.BLOCKED
         assert bot.is_radio_offline is True
 
     def test_fallback_trial_send_is_settled_by_its_outcome(self, tmp_path):
@@ -1446,7 +1589,7 @@ class TestRadioOfflineRecovery:
                 broken, trial, error_label="x", loop_gone_label=None,
                 reports_outcome=False, run_fallback=scheduler._run_in_temporary_loop,
             )
-        assert bot._radio_offline_trial == 'armed'
+        assert bot._send_phase is SendPhase.ARMED
 
     def test_an_older_trial_cannot_act_during_a_newer_one(self, tmp_path):
         bot = self._offline_bot(tmp_path)
@@ -1465,9 +1608,9 @@ class TestRadioOfflineRecovery:
         assert asyncio.run(bot._as_offline_trial(inside(), second)) is False
         # ... and its late settlement does not touch the newer trial.
         bot._record_send_inconclusive(first)
-        assert bot._radio_offline_trial == 'in_flight'
+        assert bot._send_phase is SendPhase.IN_FLIGHT
         bot._record_send_failure(scheduler=self.scheduler, trial=first)
-        assert bot._radio_offline_trial == 'in_flight'
+        assert bot._send_phase is SendPhase.IN_FLIGHT
 
     def test_a_late_success_from_an_old_trial_cannot_clear_a_newer_outage(self, tmp_path):
         bot = self._offline_bot(tmp_path)
@@ -1482,7 +1625,7 @@ class TestRadioOfflineRecovery:
         _, new_trial = bot._admit_measured_send()
         bot._record_send_success(old_trial)
         assert bot.is_radio_offline is True
-        assert bot._radio_offline_trial == 'in_flight'
+        assert bot._send_phase is SendPhase.IN_FLIGHT
         bot._record_send_success(new_trial)
         assert bot.is_radio_offline is False
 
@@ -1508,7 +1651,7 @@ class TestRadioOfflineRecovery:
         with patch("asyncio.run_coroutine_threadsafe", side_effect=submit):
             scheduler.send_scheduled_message("general", "hello")
         future.cancel.assert_called_once()
-        assert bot._radio_offline_trial is None
+        assert bot._send_phase is SendPhase.BLOCKED
 
     def test_trial_is_settled_when_the_wrapper_fails_before_sending(self, tmp_path):
         from modules.scheduler import MessageScheduler
@@ -1519,10 +1662,10 @@ class TestRadioOfflineRecovery:
         scheduler.get_current_time = MagicMock(side_effect=RuntimeError("clock"))
         for send in (lambda: scheduler.send_scheduled_message("general", "hello"), scheduler.send_interval_advert):
             self._probe_ok(bot)
-            assert bot._radio_offline_trial == 'armed'
+            assert bot._send_phase is SendPhase.ARMED
             with pytest.raises(RuntimeError):
                 send()
-            assert bot._radio_offline_trial == 'armed'  # not stranded in flight
+            assert bot._send_phase is SendPhase.ARMED  # not stranded in flight
 
     def test_a_reply_can_take_the_trial_and_clear_the_outage(self, tmp_path):
         bot = self._offline_bot(tmp_path)
@@ -1549,7 +1692,7 @@ class TestRadioOfflineRecovery:
 
         assert asyncio.run(bot._send_as_offline_trial(trial, send)) is False
         assert bot.is_radio_offline is True
-        assert bot._radio_offline_trial is None
+        assert bot._send_phase is SendPhase.BLOCKED
         assert len(self.alerts) == 1
 
     def test_command_manager_send_claims_the_trial_and_settles_it(self, tmp_path):
@@ -1565,7 +1708,7 @@ class TestRadioOfflineRecovery:
             # Armed: this send takes the trial, passes the guard under it, and fails it.
             assert asyncio.run(bot.command_manager.send_channel_message("general", "hi")) is False
             assert refused.await_count == 1
-            assert bot._radio_offline_trial is None
+            assert bot._send_phase is SendPhase.BLOCKED
             # The next send is suppressed again until another probe.
             assert asyncio.run(bot.command_manager.send_dm("someone", "hi")) is False
             assert refused.await_count == 1

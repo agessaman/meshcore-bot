@@ -5,9 +5,8 @@
 {% block extra_css %}
 <style>
     /* ── Receiver tape ──────────────────────────────────────────────────────
-       One row per transmission the radio heard. Colors come from the
-       base.html tokens; the only page-local tokens are the route data colors
-       (DESIGN.md: flood blue, direct teal) and the fresh-row wash. */
+       One row per transmission the radio heard. The page adds data colors
+       to the theme surfaces and text colors from base.html. */
     :root {
         --rt-route-flood: #0d6efd;
         --rt-route-direct: #20c997;
@@ -24,6 +23,7 @@
         --rt-type-mix: black;
         --rt-lens-all: #0d6efd;
         --rt-lens-message: #2a78d6;
+        --rt-lens-packet: color-mix(in srgb, var(--rt-route-direct) 72%, black);
         --rt-lens-on: #ffffff;
     }
 
@@ -41,6 +41,7 @@
         --rt-type-mix: white;
         --rt-lens-all: #6ea8fe;
         --rt-lens-message: #3987e5;
+        --rt-lens-packet: var(--rt-route-direct);
         --rt-lens-on: #1a1a1a;
     }
 
@@ -287,6 +288,85 @@
         border-radius: 0.375rem;
         box-shadow: 0 2px 4px var(--shadow-color);
         overflow: hidden;
+    }
+
+    .rt-columns {
+        display: grid;
+        gap: 1rem;
+    }
+
+    .rt-column {
+        min-width: 0;
+        max-height: 55vh;
+        overflow-y: auto;
+        scroll-padding-top: 3rem;
+    }
+
+    .rt-column--command { --rt-kind: var(--rt-bot); }
+    .rt-column--packet { --rt-kind: var(--rt-lens-packet); }
+    .rt-column--message { --rt-kind: var(--rt-lens-message); }
+
+    /* A light wash of the kind color tells the columns apart at a glance;
+       the header carries the stronger accent. Fresh rows fade back to it. */
+    .rt-column {
+        background-color: color-mix(in srgb, var(--rt-kind) 5%, var(--card-bg));
+        border-color: color-mix(in srgb, var(--rt-kind) 35%, var(--border-color));
+    }
+
+    .rt-column .rt-reply-head {
+        flex-wrap: wrap;
+        overflow-wrap: anywhere;
+    }
+
+    /* A third of the width is too narrow for one-line rows: wrap the text and
+       the signal line, but clamp them so a long path can't fill the column. */
+    .rt-column .rt-l1,
+    .rt-column .rt-l2 {
+        display: -webkit-box;
+        -webkit-box-orient: vertical;
+        -webkit-line-clamp: 3;
+        white-space: normal;
+        overflow-wrap: anywhere;
+    }
+
+    .rt-column .rt-l2 {
+        -webkit-line-clamp: 2;
+    }
+
+    .rt-column h2 {
+        position: sticky;
+        top: 0;
+        z-index: 1;
+        margin: 0;
+        padding: 0.75rem;
+        color: var(--text-color);
+        background: color-mix(in srgb, var(--rt-kind) 14%, var(--card-bg));
+        border-top: 4px solid var(--rt-kind);
+        border-bottom: 1px solid var(--border-color);
+        font-size: 1rem;
+        font-weight: 600;
+    }
+
+    .rt-column h2 i {
+        margin-right: 0.25rem;
+        color: color-mix(in srgb, var(--rt-kind) 75%, var(--rt-type-mix));
+    }
+
+    .rt-column ol {
+        margin: 0;
+        padding: 0;
+        list-style: none;
+    }
+
+    @media (min-width: 1200px) {
+        .rt-columns {
+            grid-template-columns: repeat(3, minmax(0, 1fr));
+        }
+
+        .rt-column {
+            max-height: none;
+            height: max(18rem, 100dvh - 19rem);
+        }
     }
 
     .rt-kept {
@@ -660,9 +740,13 @@
     .rt-lens--message { --lens: var(--rt-lens-message); }
     .rt-lens--command { --lens: var(--rt-bot); }
 
-    .rt-lens:hover {
+    /* Bootstrap's .btn-check + .btn:hover outranks .rt-lens:hover and swaps in
+       its default button colors, which vanish on the dark background. */
+    .rt-lens:hover,
+    .btn-check + .rt-lens:hover {
         color: color-mix(in oklch, var(--lens) 82%, var(--rt-type-mix));
         background-color: color-mix(in srgb, var(--lens) 12%, transparent);
+        border-color: color-mix(in srgb, var(--lens) 55%, transparent);
     }
 
     .btn-check:checked + .rt-lens {
@@ -732,11 +816,11 @@
             gap: 0.35rem;
         }
 
-        .rt-filters > :not(.rt-filters-toggle):not(.rt-filter-count) {
+        .rt-filters > :not(.rt-filters-toggle):not(.rt-filter-count):not(.rt-view) {
             display: none;
         }
 
-        .rt-filters.is-open > :not(.rt-filters-toggle):not(.rt-filter-count) {
+        .rt-filters.is-open > :not(.rt-filters-toggle):not(.rt-filter-count):not(.rt-view) {
             display: flex;
         }
 
@@ -1136,10 +1220,16 @@
 
 <!-- Filters: lenses on the same rows, never a split into more rows -->
 <div class="rt-filters" id="rt-filters" role="search" aria-label="Filter the tape">
+    <div class="btn-group btn-group-sm rt-view" role="group" aria-label="View">
+        <input type="radio" class="btn-check" name="rt-view" id="rt-view-tape" value="tape" aria-controls="rt-tape" checked>
+        <label class="btn rt-lens" for="rt-view-tape">Tape</label>
+        <input type="radio" class="btn-check" name="rt-view" id="rt-view-columns" value="columns" aria-controls="rt-columns">
+        <label class="btn rt-lens" for="rt-view-columns">Columns</label>
+    </div>
     <button type="button" class="btn btn-sm btn-outline-secondary rt-filters-toggle" id="rt-filters-toggle" aria-expanded="false" aria-controls="rt-filters">
         <i class="fas fa-filter" aria-hidden="true"></i> Filters <span id="rt-filters-active"></span>
     </button>
-    <div class="btn-group btn-group-sm" role="group" aria-label="Show">
+    <div class="btn-group btn-group-sm" role="group" id="rt-kinds" aria-label="Show">
         <input type="radio" class="btn-check" name="rt-kind" id="rt-kind-all" value="all" checked>
         <label class="btn rt-lens rt-lens--all" for="rt-kind-all"><i class="fas fa-layer-group" aria-hidden="true"></i> Everything</label>
         <input type="radio" class="btn-check" name="rt-kind" id="rt-kind-message" value="message">
@@ -1164,9 +1254,26 @@
     <ol class="rt-kept-list" id="rt-kept-list"></ol>
 </section>
 
-<ol class="rt-tape" id="rt-tape" aria-label="Transmissions heard, newest first">
-    <li class="rt-empty" id="rt-empty">Connecting to the bot…</li>
-</ol>
+<div id="rt-feed">
+    <ol class="rt-tape" id="rt-tape" aria-label="Transmissions heard, newest first">
+        <li class="rt-empty" id="rt-empty">Connecting to the bot…</li>
+        <li class="rt-divider rt-history" hidden>Heard before you opened this page</li>
+    </ol>
+    <div class="rt-columns" id="rt-columns" hidden>
+        {% for kind, title, icon in [('command', 'Commands', 'robot'), ('packet', 'Packets', 'tower-broadcast'), ('message', 'Messages', 'comment')] %}
+        <section class="rt-tape rt-column rt-column--{{ kind }}" aria-labelledby="rt-{{ kind }}-title">
+            <h2 id="rt-{{ kind }}-title">
+                <i class="fas fa-{{ icon }}" aria-hidden="true"></i>
+                {{ title }} <span class="rt-filter-count">(0)</span>
+            </h2>
+            <ol data-kind="{{ kind }}" aria-label="{{ title }}, newest first">
+                <li class="rt-empty">No {{ title|lower }} yet.</li>
+                <li class="rt-divider rt-history" hidden>Heard before you opened this page</li>
+            </ol>
+        </section>
+        {% endfor %}
+    </div>
+</div>
 
 <!-- Packet Detail Modal -->
 <div class="modal fade" id="packetDetailModal" tabindex="-1" aria-labelledby="packetDetailModalLabel" aria-hidden="true">
@@ -1534,7 +1641,10 @@
     let lastPointerMove = 0;
     let pendingDropped = 0;
     let clearedAt = null;
-    let divider = null;
+    let columnsMode = false;
+    const feed = document.getElementById('rt-feed');
+    const columns = document.getElementById('rt-columns');
+    const lists = new Map(Array.from(columns.querySelectorAll('ol'), list => [list.dataset.kind, list]));
 
     const tape = document.getElementById('rt-tape');
     const emptyRow = document.getElementById('rt-empty');
@@ -1976,26 +2086,20 @@
         tx.receptions.concat(tx.echoes).forEach(r => packetStore.delete(r.id));
         replyOwner.forEach((key, hash) => { if (key === tx.key) replyOwner.delete(hash); });
         commandIndex.forEach((key, id) => { if (key === tx.key) commandIndex.delete(id); });
-        if (divider && !divider.nextElementSibling) {
-            divider.remove();
-            divider = null;
-        }
     }
 
     function enforceCap() {
-        let rows = tape.querySelectorAll('.rt-row');
-        let excess = rows.length - MAX_ROWS;
-        for (let i = rows.length - 1; i >= 0 && excess > 0; i--) {
-            const tx = txs.get(rows[i].dataset.key);
-            if (tx) {
-                removeTx(tx);
-                excess--;
-            }
-        }
+        // DOM order spans separate lists in Columns. Evict history first, then oldest live.
+        const rows = Array.from(txs.values()).filter(tx => !tx.kept);
+        if (rows.length <= MAX_ROWS) return;
+        rows.sort((a, b) => b.history - a.history || a.t - b.t);
+        rows.slice(0, rows.length - MAX_ROWS).forEach(removeTx);
     }
 
     // ── Rendering ──
 
+    // One column per transmission. Commands include their trigger and reply echoes,
+    // messages include decoded text, and everything else stays in Packets.
     function readingOf(tx) {
         if (tx.command) return 'command';
         if (tx.message || tx.decoded) return 'message';
@@ -2331,9 +2435,11 @@
         if (tx.command) li.appendChild(buildReply(tx));
         li.appendChild(detail);
 
-        if (!li.isConnected) {
-            if (tx.kept) keptList.prepend(li);
-            else insertRow(tx);
+        if (tx.kept) {
+            if (!li.isConnected) keptList.prepend(li);
+        } else {
+            // Decoding or joining a later event can change the column.
+            insertRow(tx);
         }
         li.hidden = !tx.kept && !matches(tx);
         // A repeat only changes its count, so only the count lights up; a busy
@@ -2342,7 +2448,7 @@
         if (heard) heard.classList.add('is-bumped');
         else if (change === 'new' || change === 'update') flash(li);
         if (refocus) li.querySelector(refocus)?.focus({ preventScroll: true });
-        if (change === 'new') enforceCap();
+        if (change === 'new' || change === 'none') enforceCap();
         updateCounts();
     }
 
@@ -2376,8 +2482,17 @@
     function insertMarker(t, text, extraClass) {
         const li = makeElement('li', `rt-divider rt-marker ${extraClass || ''}`.trim(), text);
         li.dataset.t = String(t);
+        placeMarker(li);
+        const markers = feed.querySelectorAll('.rt-marker');
+        for (let i = markers.length - 1; i >= MAX_MARKERS; i--) markers[i].remove();
+    }
+
+    function placeMarker(li) {
+        const t = Number(li.dataset.t);
+        const list = columnsMode ? lists.get('packet') : tape;
+        const divider = list.querySelector('.rt-history');
         let ref = null;
-        for (const child of tape.children) {
+        for (const child of list.children) {
             if (child === divider) {
                 ref = divider;
                 break;
@@ -2389,9 +2504,7 @@
                 break;
             }
         }
-        tape.insertBefore(li, ref);
-        const markers = tape.querySelectorAll('.rt-marker');
-        for (let i = markers.length - 1; i >= MAX_MARKERS; i--) markers[i].remove();
+        list.insertBefore(li, ref);
     }
 
     // The reconnect replays the newest 50 rows. If the oldest of them reaches
@@ -2413,14 +2526,12 @@
     }
 
     function insertRow(tx) {
-        emptyRow.hidden = true;
-        if (tx.history && !divider) {
-            divider = makeElement('li', 'rt-divider', 'Heard before you opened this page');
-            tape.appendChild(divider);
-        }
+        const list = columnsMode ? lists.get(readingOf(tx)) : tape;
+        if (tx.el.parentElement === list) return;
+        const divider = list.querySelector('.rt-history');
         let ref = null;
         let inZone = !tx.history;
-        for (const child of tape.children) {
+        for (const child of list.children) {
             if (child === divider) {
                 if (!tx.history) {
                     ref = divider;
@@ -2436,7 +2547,7 @@
                 break;
             }
         }
-        tape.insertBefore(tx.el, ref);
+        list.insertBefore(tx.el, ref);
     }
 
     function toggleKeep(tx) {
@@ -2446,6 +2557,19 @@
         keptSection.hidden = keptList.children.length === 0;
         document.getElementById('rt-kept-count').textContent = keptList.children.length ? `(${keptList.children.length})` : '';
         tx.el.querySelector('.rt-keep')?.focus({ preventScroll: true });
+    }
+
+    function setLayout(layout) {
+        columnsMode = layout === 'columns';
+        document.getElementById(columnsMode ? 'rt-view-columns' : 'rt-view-tape').checked = true;
+        document.getElementById('rt-kinds').hidden = columnsMode;
+        columns.hidden = !columnsMode;
+        view.kind = columnsMode ? 'all' : document.querySelector('input[name="rt-kind"]:checked').value;
+        feed.querySelectorAll('.rt-row').forEach(li => insertRow(txs.get(li.dataset.key)));
+        feed.querySelectorAll('.rt-marker').forEach(placeMarker);
+        applyFilters();
+        measureScroll();
+        flush(false);
     }
 
     // ── Filters ──
@@ -2476,7 +2600,7 @@
     }
 
     function applyFilters() {
-        tape.querySelectorAll('.rt-row').forEach(li => {
+        feed.querySelectorAll('.rt-row').forEach(li => {
             const tx = txs.get(li.dataset.key);
             li.hidden = !tx || !matches(tx);
         });
@@ -2500,23 +2624,39 @@
     }
 
     function updateCounts() {
-        const rows = tape.querySelectorAll('.rt-row');
+        let total = 0;
         let shown = 0;
-        rows.forEach(li => { if (!li.hidden) shown++; });
-        document.getElementById('rt-filter-count').textContent =
-            filtersActive() && rows.length ? `${shown} of ${rows.length} shown` : '';
-        if (divider) {
-            let anyHistory = false;
-            for (let el = divider.nextElementSibling; el; el = el.nextElementSibling) {
-                if (!el.hidden) { anyHistory = true; break; }
+        for (const list of columnsMode ? lists.values() : [tape]) {
+            const rows = list.querySelectorAll('.rt-row');
+            let count = 0;
+            let hasHistory = false;
+            for (const row of rows) {
+                if (row.hidden) continue;
+                count++;
+                if (txs.get(row.dataset.key)?.history) hasHistory = true;
             }
-            divider.hidden = !anyHistory;
+            total += rows.length;
+            shown += count;
+            list.querySelector('.rt-history').hidden = !hasHistory;
+            if (!columnsMode) continue;
+            list.parentElement.querySelector('.rt-filter-count').textContent = `(${count})`;
+            const empty = list.querySelector('.rt-empty');
+            empty.hidden = count > 0;
+            if (!count) {
+                empty.textContent = filtersActive()
+                    ? `No ${list.dataset.kind}s match these filters.`
+                    : `No ${list.dataset.kind}s yet.`;
+            }
         }
-        updateEmpty(rows.length, shown);
+        // Keep the receiver's connection and troubleshooting hints when nothing has arrived.
+        tape.hidden = columnsMode && total > 0;
+        updateEmpty(total, shown);
+        document.getElementById('rt-filter-count').textContent =
+            filtersActive() && total ? `${shown} of ${total} shown` : '';
     }
 
     function updateEmpty(total, shown) {
-        if (total > 0 && shown > 0) {
+        if (total > 0 && (columnsMode || shown > 0)) {
             emptyRow.hidden = true;
             return;
         }
@@ -2588,7 +2728,7 @@
 
     function clearTape() {
         Array.from(txs.values()).forEach(tx => { if (!tx.kept) removeTx(tx); });
-        tape.querySelectorAll('.rt-marker').forEach(li => li.remove());
+        feed.querySelectorAll('.rt-marker').forEach(li => li.remove());
         clearedAt = nowServer();
         updateCounts();
     }
@@ -2601,7 +2741,7 @@
 
     function keyboardHolds() {
         try {
-            return !!tape.querySelector(':focus-visible');
+            return !!feed.querySelector(':focus-visible');
         } catch (e) {
             return false;  // browsers without :focus-visible
         }
@@ -2706,7 +2846,8 @@
 
     function measureScroll() {
         const stripBottom = strip.getBoundingClientRect().bottom;
-        hold.scrolled = tape.getBoundingClientRect().top < stripBottom - 4;
+        hold.scrolled = feed.getBoundingClientRect().top < stripBottom - 4 ||
+            (columnsMode && Array.from(columns.children).some(column => column.scrollTop > 4));
     }
 
     // ── Strip ──
@@ -2843,7 +2984,8 @@
     document.getElementById('rt-pause').addEventListener('click', () => setPaused(!hold.paused));
     document.getElementById('rt-pending').addEventListener('click', () => {
         if (hold.scrolled) {
-            const top = tape.getBoundingClientRect().top + window.scrollY - strip.offsetHeight - 16;
+            for (const column of columns.children) column.scrollTop = 0;
+            const top = feed.getBoundingClientRect().top + window.scrollY - strip.offsetHeight - 16;
             window.scrollTo({ top: Math.max(0, top), behavior: 'smooth' });
             hold.scrolled = false;
         }
@@ -2905,7 +3047,7 @@
         }
     });
 
-    [tape, keptList].forEach(list => {
+    [feed, keptList].forEach(list => {
         list.addEventListener('pointermove', e => {
             if (e.pointerType !== 'mouse') return;
             hold.pointer = true;
@@ -2916,10 +3058,10 @@
             flush(false);
         });
     });
-    tape.addEventListener('focusout', () => setTimeout(() => flush(false), 0));
+    feed.addEventListener('focusout', () => setTimeout(() => flush(false), 0));
 
     let scrollQueued = false;
-    window.addEventListener('scroll', () => {
+    function queueScroll() {
         if (scrollQueued) return;
         scrollQueued = true;
         requestAnimationFrame(() => {
@@ -2927,7 +3069,20 @@
             measureScroll();
             if (!hold.scrolled) flush(false);
         });
-    }, { passive: true });
+    }
+    window.addEventListener('scroll', queueScroll, { passive: true });
+    columns.addEventListener('scroll', queueScroll, true);
+
+    const layoutKey = 'meshcore.realtime.view';
+    document.querySelectorAll('input[name="rt-view"]').forEach(radio => {
+        radio.addEventListener('change', () => {
+            setLayout(radio.value);
+            try { localStorage.setItem(layoutKey, radio.value); } catch { /* Storage disabled */ }
+        });
+    });
+    let layout = 'tape';
+    try { layout = localStorage.getItem(layoutKey) || layout; } catch { /* Storage disabled */ }
+    setLayout(layout);
 
     setInterval(() => {
         flush(false);

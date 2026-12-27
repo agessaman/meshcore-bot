@@ -62,6 +62,8 @@ from .utils import (
 # timestamp. Someone sending that text again gets a new timestamp.
 _DUPLICATE_MESSAGE_WINDOW_SECONDS = 5.0
 _DUPLICATE_MESSAGE_CACHE_MAX = 512
+_DM_CONTACT_REFRESH_INTERVAL = 30.0
+_DM_CONTACT_REFRESH_CACHE_MAX = 256
 
 
 class MessageHandler(MeshGraphRecorderMixin, ContactEventsMixin, RfCorrelationMixin, RfLogMixin, ChannelMessageMixin):
@@ -76,6 +78,9 @@ class MessageHandler(MeshGraphRecorderMixin, ContactEventsMixin, RfCorrelationMi
     def __init__(self, bot: Any) -> None:
         self.bot = bot
         self.logger = bot.logger
+        # Per-sender throttle for contact refreshes on unknown DM prefixes, so one
+        # stranger can't hold off the refresh for an admin added after startup.
+        self._next_dm_contact_refresh: OrderedDict[str, float] = OrderedDict()
         # Cache for storing SNR and RSSI data from RF log events (bounded LRU)
         self.snr_cache: OrderedDict[str, float] = OrderedDict()
         self.rssi_cache: OrderedDict[str, float] = OrderedDict()
@@ -279,6 +284,37 @@ class MessageHandler(MeshGraphRecorderMixin, ContactEventsMixin, RfCorrelationMi
             return None
         return next((contact for contact in contacts.values() if predicate(contact)), None)
 
+    async def _resolve_dm_contact(self, prefix: str) -> dict[str, Any] | None:
+        """Resolve a DM sender even when the radio added the contact after startup."""
+        def matches(contact: dict[str, Any]) -> bool:
+            return contact.get("public_key", "").startswith(prefix)
+
+        contact = self._find_contact(matches)
+        if contact or not prefix:
+            return contact
+
+        mc = self.bot.meshcore
+        pending = getattr(mc, "pending_contacts", None)
+        if isinstance(pending, dict):
+            contact = next((c for c in pending.values() if matches(c)), None)
+            if contact:
+                return contact
+
+        now = time.monotonic()
+        if now < self._next_dm_contact_refresh.get(prefix, 0.0):
+            return None
+        self._next_dm_contact_refresh[prefix] = now + _DM_CONTACT_REFRESH_INTERVAL
+        self._next_dm_contact_refresh.move_to_end(prefix)
+        while len(self._next_dm_contact_refresh) > _DM_CONTACT_REFRESH_CACHE_MAX:
+            self._next_dm_contact_refresh.popitem(last=False)
+        try:
+            # follow=True includes dirty snapshots. The command serializer locks the frame.
+            await mc.ensure_contacts(follow=True)
+        except Exception as exc:
+            self.logger.debug("Could not refresh contacts for DM sender: %s", exc)
+            return None
+        return self._find_contact(matches)
+
     def _viewer_bridge(self) -> Any:
         """The web viewer's bot-side bridge, or None when the viewer integration is off."""
         integration = getattr(self.bot, "web_viewer_integration", None)
@@ -413,7 +449,7 @@ class MessageHandler(MeshGraphRecorderMixin, ContactEventsMixin, RfCorrelationMi
             sender_name = sender_id  # Default to sender_id
             # An empty prefix matches the first contact here; that is long-standing
             # behavior for the display name, but the full key below requires a prefix.
-            contact = self._find_contact(lambda c: c.get("public_key", "").startswith(sender_id))
+            contact = await self._resolve_dm_contact(sender_id)
             if contact:
                 # Use the contact name if available, otherwise use adv_name
                 sender_name = sanitize_name(contact.get("name", contact.get("adv_name", sender_id)))

@@ -340,7 +340,7 @@ def main():
     except DatabaseRestoreError as exc:
         print(f"Error: pending database restore was not applied: {exc}", file=sys.stderr)
         print(
-            "The active database was left unchanged. Correct or remove the pending restore "
+            "Review the restore diagnostics and verify the active database and pending restore "
             "file before restarting.",
             file=sys.stderr,
         )

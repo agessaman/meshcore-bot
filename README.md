@@ -354,7 +354,7 @@ radio_offline_alert_email =          # alert recipient(s); falls back to nightly
 #            {hops}, {hops_label}, {elapsed}, {packet_hash}, {path_distance}, {firstlast_distance},
 #            {total_contacts}, {total_repeaters}, {total_companions}, ...
 test = "Message received from {sender} | {connection_info}"
-help = "Bot Help: test, ping, help, hello, cmd, wx, aqi, sun, moon, solar, hfcond, satpass, dice, roll, joke, dadjoke, sports, channels, path, prefix, repeater, stats, alert"
+# Leave help and cmd unset to generate lists from the enabled commands.
 ```
 
 ### Channels
@@ -547,7 +547,8 @@ Example:
 [Keywords]
 test = "Message received from {sender} | {connection_info}"
 ping = "Pong!"
-help = "Bot Help: test, ping, help, hello, cmd, wx, gwx, aqi, sun, moon, solar, solarforecast, hfcond, satpass, dice, roll, joke, dadjoke, sports, channels, path, prefix, repeater, stats, multitest, alert, webviewer"
+# Uncomment to replace the generated help list with a fixed reply.
+# help = "Try 'help ping' for details."
 ```
 
 ## Hardware Setup

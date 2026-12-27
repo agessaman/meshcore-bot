@@ -4,12 +4,14 @@ from __future__ import annotations
 
 import asyncio
 import json
+import sqlite3
 from configparser import ConfigParser
 from datetime import datetime, timezone
 from unittest.mock import AsyncMock, MagicMock, Mock, patch
 
 import pytest
 
+from modules.command_manager import ChannelSendOutcome
 from modules.db_manager import DBManager
 from modules.feed_manager import FeedManager
 
@@ -615,7 +617,7 @@ class TestQueueAndProcessMessageQueue:
         fm = fm_with_db
         bot = fm.bot
         bot.command_manager = MagicMock()
-        bot.command_manager.send_channel_message = AsyncMock(return_value=True)
+        bot.command_manager.send_channel_message_outcome = AsyncMock(return_value=ChannelSendOutcome(1, 1))
 
         with bot.db_manager.connection() as conn:
             conn.execute(
@@ -632,7 +634,7 @@ class TestQueueAndProcessMessageQueue:
 
         await fm.process_message_queue()
 
-        bot.command_manager.send_channel_message.assert_awaited_once_with("#news", "queued body")
+        bot.command_manager.send_channel_message_outcome.assert_awaited_once_with("#news", "queued body", scope=None, start_chunk=0)
 
         with bot.db_manager.connection() as conn:
             sent = conn.execute(
@@ -646,6 +648,260 @@ class TestQueueAndProcessMessageQueue:
                 (fid, "q1"),
             ).fetchone()[0]
             assert act == 1
+
+
+def test_delivery_rolls_back_and_can_only_complete_once(fm_with_db):
+    fm = fm_with_db
+    db = fm.bot.db_manager
+    _seed_feed_subscription(db)
+    with db.connection() as conn:
+        conn.execute("""INSERT INTO feed_message_queue (feed_id, channel_name, message, item_id)
+                        VALUES (1, 'general', 'post', 'a')""")
+        conn.execute("""CREATE TRIGGER fail_activity BEFORE INSERT ON feed_activity
+                        BEGIN SELECT RAISE(ABORT, 'activity failed'); END""")
+        conn.commit()
+        row = conn.execute("SELECT * FROM feed_message_queue").fetchone()
+    with pytest.raises(sqlite3.IntegrityError, match="activity failed"):
+        fm._complete_delivery(row)
+    with db.connection() as conn:
+        assert conn.execute("SELECT sent_at FROM feed_message_queue").fetchone()[0] is None
+        conn.execute("DROP TRIGGER fail_activity")
+    assert fm._complete_delivery(row)
+    assert not fm._complete_delivery(row)
+    with db.connection() as conn:
+        assert conn.execute("SELECT count(*) FROM feed_activity").fetchone()[0] == 1
+
+
+async def test_accepted_but_uncommitted_delivery_warns_and_observes_cooldown(fm_with_db):
+    fm = fm_with_db
+    db = fm.bot.db_manager
+    _seed_feed_subscription(db)
+    with db.connection() as conn:
+        conn.execute("""INSERT INTO feed_message_queue (feed_id, channel_name, message, item_id)
+                        VALUES (1, 'general', 'post', 'a')""")
+        conn.commit()
+    send = fm.bot.command_manager.send_channel_message_outcome = AsyncMock(return_value=ChannelSendOutcome(1, 1))
+    with patch.object(fm, "_insert_feed_activity", side_effect=sqlite3.OperationalError("busy")):
+        await fm.process_message_queue()
+        await fm.process_message_queue()
+    send.assert_awaited_once()
+    with db.connection() as conn:
+        assert conn.execute("SELECT sent_at FROM feed_message_queue").fetchone()[0] is None
+        assert "Retry may duplicate" in conn.execute("SELECT error_message FROM feed_errors").fetchone()[0]
+
+
+@pytest.mark.parametrize("deleted", [False, True])
+async def test_completion_retries_without_resending(fm_with_db, deleted):
+    fm = fm_with_db
+    db = fm.bot.db_manager
+    _seed_feed_subscription(db)
+    with db.connection() as conn, conn:
+        conn.execute("""INSERT INTO feed_message_queue (feed_id, channel_name, message, item_id)
+                        VALUES (1, 'general', 'post', 'a')""")
+    send = fm.bot.command_manager.send_channel_message_outcome = AsyncMock(return_value=ChannelSendOutcome(1, 1))
+    with patch("modules.feed_manager.time.time") as clock:
+        with patch.object(fm, "_complete_delivery", side_effect=sqlite3.OperationalError("busy")) as complete:
+            for clock.return_value in (1000, 1100, 1200):
+                await fm.process_message_queue()
+            assert complete.call_count == 3
+        if deleted:
+            with db.connection() as conn, conn:
+                conn.execute("DELETE FROM feed_message_queue")
+        clock.return_value = 1300
+        await fm.process_message_queue()
+    send.assert_awaited_once()
+    assert not fm._pending_completions
+    with db.connection() as conn:
+        assert conn.execute("SELECT count(*) FROM feed_errors").fetchone()[0] == 1
+        assert conn.execute("SELECT count(*) FROM feed_activity").fetchone()[0] == int(not deleted)
+        assert conn.execute("SELECT count(sent_at) FROM feed_message_queue").fetchone()[0] == int(not deleted)
+
+
+async def test_failed_completions_rotate_between_polls(fm_with_db):
+    fm = fm_with_db
+    db = fm.bot.db_manager
+    _seed_feed_subscription(db)
+    _seed_feed_subscription(db, 2, "news")
+    with db.connection() as conn, conn:
+        conn.executemany("""INSERT INTO feed_message_queue (feed_id, channel_name, message, item_id)
+                            VALUES (?, 'general', ?, ?)""", [(1, "first", "a"), (2, "second", "b")])
+    send = fm.bot.command_manager.send_channel_message_outcome = AsyncMock(return_value=ChannelSendOutcome(1, 1))
+    with patch.object(fm, "_complete_delivery", side_effect=sqlite3.OperationalError("busy")) as complete:
+        await fm.process_message_queue()
+        complete.reset_mock()
+        await fm.process_message_queue()
+        assert complete.call_count == 1
+        await fm.process_message_queue()
+        assert [call.args[0]["item_id"] for call in complete.call_args_list] == ["a", "b"]
+    assert send.await_count == 2
+
+
+async def test_pending_completion_does_not_block_ready_messages(fm_with_db):
+    fm = fm_with_db
+    db = fm.bot.db_manager
+    _seed_feed_subscription(db)
+    _seed_feed_subscription(db, 2, "news")
+    with db.connection() as conn, conn:
+        conn.execute("UPDATE feed_subscriptions SET message_send_interval_seconds = 10")
+        conn.executemany("""INSERT INTO feed_message_queue (feed_id, channel_name, message, item_id)
+                            VALUES (?, 'general', ?, ?)""", [(1, "first", "a"), (1, "next", "b"), (2, "other", "c")])
+    send = fm.bot.command_manager.send_channel_message_outcome = AsyncMock(return_value=ChannelSendOutcome(1, 1))
+    complete = fm._complete_delivery
+
+    def fail_first(row):
+        if row["item_id"] == "a":
+            raise sqlite3.OperationalError("busy")
+        return complete(row)
+
+    with patch.object(fm, "_complete_delivery", side_effect=fail_first), patch("modules.feed_manager.time.time") as clock:
+        for clock.return_value in (1000, 1009):
+            await fm.process_message_queue()
+        assert [call.args[1] for call in send.await_args_list] == ["first", "other"]
+        clock.return_value = 1010
+        await fm.process_message_queue()
+        assert [call.args[1] for call in send.await_args_list] == ["first", "other", "next"]
+
+
+@pytest.mark.parametrize("interval", [2, 60])
+async def test_failed_send_backoff_and_recovery(fm_with_db, interval):
+    fm = fm_with_db
+    db = fm.bot.db_manager
+    _seed_feed_subscription(db)
+    with db.connection() as conn, conn:
+        conn.execute("UPDATE feed_subscriptions SET message_send_interval_seconds = ?", (interval,))
+        conn.executemany("""INSERT INTO feed_message_queue (feed_id, channel_name, message, item_id)
+                            VALUES (1, 'general', ?, ?)""", [("first", "a"), ("next", "b")])
+    fm.logger = MagicMock()
+    send = fm.bot.command_manager.send_channel_message_outcome = AsyncMock(
+        side_effect=[
+            ChannelSendOutcome(0, 1), ChannelSendOutcome(0, 1), RuntimeError("offline"), RuntimeError("offline"),
+            ChannelSendOutcome(1, 1), ChannelSendOutcome(0, 1), ChannelSendOutcome(1, 1),
+        ]
+    )
+    delay = max(interval, 30)
+    with patch("modules.feed_manager.time.time", return_value=1000) as clock:
+        await fm.process_message_queue()
+        for attempt in range(1, 5):
+            clock.return_value += delay - 1
+            await fm.process_message_queue()
+            assert send.await_count == attempt
+            clock.return_value += 1
+            await fm.process_message_queue()
+        clock.return_value += interval
+        await fm.process_message_queue()
+        clock.return_value += delay
+        await fm.process_message_queue()
+    assert [call.args[1] for call in send.await_args_list] == ["first"] * 5 + ["next"] * 2
+    assert fm.logger.warning.call_count == 2
+    fm.logger.error.assert_called_once_with("Error sending queued feed message: offline")
+    with db.connection() as conn:
+        errors = conn.execute("SELECT error_type FROM feed_errors ORDER BY id")
+        assert [row[0] for row in errors] == ["channel", "other", "channel"]
+        assert conn.execute("SELECT count(sent_at) FROM feed_message_queue").fetchone()[0] == 2
+
+
+@pytest.mark.parametrize("change", [None, "text", "budget", "channel", "deleted"])
+async def test_feed_partial_retry(fm_with_db, change):
+    fm = fm_with_db
+    db = fm.bot.db_manager
+    _seed_feed_subscription(db)
+    with db.connection() as conn, conn:
+        conn.execute("UPDATE feed_subscriptions SET message_send_interval_seconds = 0")
+        conn.execute("""INSERT INTO feed_message_queue (feed_id, channel_name, message, item_id)
+                        VALUES (1, 'general', 'post', 'a')""")
+    manager = fm.bot.command_manager
+    manager.channel_body_budget.return_value = 140
+    send = manager.send_channel_message_outcome = AsyncMock(
+        side_effect=[ChannelSendOutcome(2, 4), RuntimeError("offline"), ChannelSendOutcome(4, 4)]
+    )
+    with patch("modules.feed_manager.time.time", return_value=1000) as clock:
+        await fm.process_message_queue()
+        await fm.process_message_queue()
+        assert send.await_count == 1
+        with db.connection() as conn, conn:
+            assert "accepted 2 of 4 chunks" in conn.execute("SELECT error_message FROM feed_errors").fetchone()[0]
+            if change == "text":
+                conn.execute("UPDATE feed_message_queue SET message = 'edited'")
+            elif change == "channel":
+                conn.execute("UPDATE feed_message_queue SET channel_name = 'news'")
+            elif change == "budget":
+                manager.channel_body_budget.return_value = 130
+            elif change == "deleted":
+                conn.execute("DELETE FROM feed_message_queue")
+        for clock.return_value in (1030, 1060):
+            await fm.process_message_queue()
+    assert not fm._send_progress
+    if change == "deleted":
+        send.assert_awaited_once()
+    else:
+        start = 0 if change else 2
+        assert [c.kwargs["start_chunk"] for c in send.await_args_list] == [0, start, start]
+        assert [c.args[1] for c in send.await_args_list] == ["post"] + ["edited" if change == "text" else "post"] * 2
+
+
+async def test_accepted_delivery_for_a_vanished_row_warns(fm_with_db):
+    fm = fm_with_db
+    db = fm.bot.db_manager
+    _seed_feed_subscription(db)
+    with db.connection() as conn:
+        conn.execute("""INSERT INTO feed_message_queue (feed_id, channel_name, message, item_id)
+                        VALUES (1, 'general', 'post', 'a')""")
+        conn.commit()
+
+    async def send_while_row_is_deleted(*_args, **_kwargs):
+        # The subscription is deleted mid-send and its queue row cascades away.
+        with db.connection() as conn:
+            conn.execute("DELETE FROM feed_message_queue")
+            conn.commit()
+        return ChannelSendOutcome(1, 1)
+
+    fm.bot.command_manager.send_channel_message_outcome = AsyncMock(side_effect=send_while_row_is_deleted)
+    fm.logger = MagicMock()
+    await fm.process_message_queue()
+    warnings = [call.args[0] for call in fm.logger.warning.call_args_list]
+    assert any("no longer queued" in w for w in warnings)
+
+
+@pytest.mark.parametrize("cooling", [True, False])
+async def test_priority_backlog_cannot_hide_another_due_feed(fm_with_db, cooling):
+    fm = fm_with_db
+    db = fm.bot.db_manager
+    _seed_feed_subscription(db)
+    _seed_feed_subscription(db, 2, "news")
+    with db.connection() as conn:
+        conn.executemany("""INSERT INTO feed_message_queue
+                            (feed_id, channel_name, message, item_id, priority)
+                            VALUES (?, 'news', ?, ?, ?)""",
+                         [(1, 'busy', str(i), 1) for i in range(10000)] + [(2, 'due', 'a', 0)])
+        conn.commit()
+    if cooling:
+        fm._feed_last_send[1] = 1000
+    send = fm.bot.command_manager.send_channel_message_outcome = AsyncMock(return_value=ChannelSendOutcome(1, 1))
+    with patch("modules.feed_manager.time.time", return_value=1000), patch.object(
+        fm, "_delivery_due", wraps=fm._delivery_due
+    ) as due:
+        await fm.process_message_queue()
+    assert [call.args[1] for call in send.await_args_list] == (["due"] if cooling else ["busy", "due"])
+    assert due.call_count <= 102  # two subscriptions and at most one batch
+
+
+async def test_feed_rounds_preserve_priority_fifo_and_batch_limit(fm_with_db):
+    fm = fm_with_db
+    db = fm.bot.db_manager
+    _seed_feed_subscription(db)
+    _seed_feed_subscription(db, 2, "news")
+    with db.connection() as conn:
+        conn.executemany("""INSERT INTO feed_message_queue
+                            (feed_id, channel_name, message, item_id, priority, queued_at)
+                            VALUES (?, 'news', ?, ?, ?, ?)""",
+                         [(1, str(i), str(i), 1, '2026-01-01') for i in range(150)]
+                         + [(2, 'other', 'a', 0, '2026-01-01'),
+                            (1, 'urgent', 'u', 2, '2026-01-02')])
+        conn.commit()
+    messages = fm._select_due_messages(1000)
+    assert [row["message"] for row in messages] == [
+        'urgent', 'other', *map(str, range(98))
+    ]
 
 
 class TestPollFeedPosting:

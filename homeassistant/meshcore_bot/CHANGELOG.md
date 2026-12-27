@@ -1,5 +1,11 @@
 # Changelog
 
+## 1.3.1
+
+### Changed
+
+- Runs MeshCore Bot 1.3.1: retries for weather alerts, earthquake alerts and feeds that no longer drop or repeat messages, steadier radio and MQTT broker reconnects, admin command fixes, and a Columns view on the Real-time page. The add-on itself is unchanged; see the bot's [changelog](https://github.com/agessaman/meshcore-bot/blob/main/CHANGELOG.md#131---2026-12-16) for everything in this release.
+
 ## 1.3.0
 
 ### Changed

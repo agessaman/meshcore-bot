@@ -6,11 +6,14 @@ Polls USGS Earthquake API and notifies a channel when earthquakes occur in a con
 
 import asyncio
 import contextlib  # noqa: F401  importable from this module on dev
+import json as _json
 from datetime import datetime, timedelta, timezone
+from enum import Enum as _Enum
 from typing import Any, Optional
 
 import requests
 
+from ..channel_retry import PartialSend, send_with_progress
 from .base_service import BaseServicePlugin
 
 # California bounding box defaults (decimal degrees)
@@ -21,6 +24,13 @@ DEFAULT_MAX_LON = -114.0
 USGS_QUERY_URL = "https://earthquake.usgs.gov/fdsnws/event/1/query"
 SEEN_IDS_MAX = 500
 METADATA_KEY_LAST_POSTED_TIME = "earthquake_last_posted_time"
+_PROGRESS_KEY = "earthquake_alert_progress"
+
+
+class _Outcome(_Enum):
+    SKIPPED = "skipped"
+    FAILED = "failed"
+    ACCEPTED = "accepted"
 
 
 class EarthquakeService(BaseServicePlugin):
@@ -128,8 +138,12 @@ class EarthquakeService(BaseServicePlugin):
 
         self._running = False
         self._poll_task: Optional[asyncio.Task] = None
-        self.seen_event_ids: set[str] = set()
         self._last_posted_time_ms: int = self._load_last_posted_time_ms()
+        self._completed: dict[str, int] = {}
+        self._alert_progress: dict[str, PartialSend] = {}
+        self._pending: dict[str, int] = {}
+        self._load_progress()
+        self.seen_event_ids: set[str] = set(self._completed)
         self._session = requests.Session()
 
         self.logger.info(
@@ -171,6 +185,25 @@ class EarthquakeService(BaseServicePlugin):
         except ValueError:
             return 0
 
+    def _load_progress(self) -> None:
+        if not getattr(self.bot, "db_manager", None):
+            return
+        raw = self.bot.db_manager.get_metadata(_PROGRESS_KEY)
+        if not raw:
+            return
+        try:
+            state = _json.loads(raw)
+            completed = {k: int(t) for k, t in state["completed"].items()}
+            pending = {k: int(t) for k, t in state["pending"].items()}
+            watermark = int(state["watermark"])
+        except (ValueError, TypeError, KeyError, AttributeError):
+            self.logger.warning("Invalid earthquake alert progress")
+            return
+        if watermark >= self._last_posted_time_ms:
+            self._last_posted_time_ms = watermark
+            self._completed = completed
+            self._pending = pending
+
     async def _poll_loop(self) -> None:
         self.logger.info(
             "Earthquake poll loop started (interval=%.1fs, window=%d min)",
@@ -211,47 +244,91 @@ class EarthquakeService(BaseServicePlugin):
             self.logger.warning("USGS response parse error: %s", e)
             return
 
-        features = data.get("features", [])
-        max_posted_time_ms = self._last_posted_time_ms
-        for quake in features:
+        cutoff = int(start_time.timestamp() * 1000)
+        changed = False
+        for event_id, timestamp in list(self._pending.items()):
+            if timestamp < cutoff:
+                self.logger.warning("Giving up on expired earthquake alert: %s", event_id)
+                del self._pending[event_id]
+                self._alert_progress.pop(event_id, None)
+                changed = True
+
+        # Legacy timestamps have no IDs, so their entire millisecond stays closed.
+        boundary_known = self._last_posted_time_ms in self._completed.values()
+        for quake in data.get("features", []):
             event_id = quake.get("id")
-            props = quake.get("properties", {})
-            event_time_ms = props.get("time") or 0
-            if not event_id or event_id in self.seen_event_ids:
+            event_time_ms = quake.get("properties", {}).get("time") or 0
+            if not event_id or event_id in self.seen_event_ids or event_id in self._completed:
                 continue
-            if event_time_ms <= self._last_posted_time_ms:
+            if event_time_ms < cutoff or event_time_ms < self._last_posted_time_ms:
+                continue
+            if event_time_ms == self._last_posted_time_ms and not boundary_known:
                 continue
 
-            try:
-                text = self._format_quake(quake)
-                if text:
-                    await self.bot.command_manager.send_channel_message(
-                        self.channel, text, scope=self.get_mesh_flood_scope()
-                    )
-                    url_detail = props.get("url", "")
-                    if self.send_link and url_detail:
-                        # Second part of the same post: the reply limiter already let the first through.
-                        await self.bot.command_manager.send_channel_message(
-                            self.channel, url_detail, scope=self.get_mesh_flood_scope(),
-                            skip_user_rate_limit=True,
-                        )
-                    self.logger.info("Earthquake alert sent: %s", event_id)
-                self.seen_event_ids.add(event_id)
-                if event_time_ms > max_posted_time_ms:
-                    max_posted_time_ms = event_time_ms
-            except Exception as e:
-                self.logger.error("Error sending earthquake alert: %s", e)
+            outcome = await self._send_alert(quake)
+            changed = True
+            if outcome is _Outcome.FAILED:
+                self._pending[event_id] = event_time_ms
+                continue
+            self._pending.pop(event_id, None)
+            self._completed[event_id] = event_time_ms
+            self.seen_event_ids.add(event_id)
 
-        if max_posted_time_ms > self._last_posted_time_ms and getattr(
-            self.bot, "db_manager", None
-        ):
-            self._last_posted_time_ms = max_posted_time_ms
-            self.bot.db_manager.set_metadata(
-                METADATA_KEY_LAST_POSTED_TIME, str(max_posted_time_ms)
-            )
+        if changed:
+            self._save_progress()
 
         if len(self.seen_event_ids) > SEEN_IDS_MAX:
             self.seen_event_ids = set(list(self.seen_event_ids)[-SEEN_IDS_MAX:])
+
+    async def _send_alert(self, quake: dict) -> _Outcome:
+        event_id = quake["id"]
+        try:
+            prior = self._alert_progress.get(event_id)
+            text = prior.text if prior else self._format_quake(quake)
+            if not text:
+                return _Outcome.SKIPPED
+            outcome = await send_with_progress(
+                self.bot.command_manager, self._alert_progress, event_id,
+                self.channel, text, scope=self.get_mesh_flood_scope(),
+            )
+            if not outcome.ok:
+                self.logger.warning("Earthquake alert not accepted: %s", event_id)
+                return _Outcome.FAILED
+        except Exception as e:
+            self.logger.error("Error sending earthquake alert: %s", e)
+            return _Outcome.FAILED
+
+        url_detail = quake.get("properties", {}).get("url", "")
+        if self.send_link and url_detail:
+            try:
+                # Second part of the same post: the reply limiter already let the first through.
+                if not await self.bot.command_manager.send_channel_message(
+                    self.channel, url_detail, scope=self.get_mesh_flood_scope(),
+                    skip_user_rate_limit=True,
+                ):
+                    self.logger.warning("Earthquake link not accepted: %s", event_id)
+            except Exception as e:
+                # The alert itself was accepted, so this never re-sends it.
+                self.logger.warning("Earthquake link failed: %s: %s", event_id, e)
+        self.logger.info("Earthquake alert sent: %s", event_id)
+        return _Outcome.ACCEPTED
+
+    def _save_progress(self) -> None:
+        # Keep successes at the boundary and beyond any gap, even if USGS omits
+        # the failed event from the next poll.
+        oldest = min(self._pending.values(), default=None)
+        watermark = max(
+            (t for t in self._completed.values() if oldest is None or t < oldest),
+            default=self._last_posted_time_ms,
+        )
+        self._completed = {k: t for k, t in self._completed.items() if t >= watermark}
+        if getattr(self.bot, "db_manager", None):
+            # Save a complete snapshot before updating the legacy timestamp.
+            state = {"watermark": watermark, "completed": self._completed, "pending": self._pending}
+            self.bot.db_manager.set_metadata(_PROGRESS_KEY, _json.dumps(state))
+            if watermark > self._last_posted_time_ms:
+                self.bot.db_manager.set_metadata(METADATA_KEY_LAST_POSTED_TIME, str(watermark))
+        self._last_posted_time_ms = watermark
 
     def _format_quake(self, quake: dict) -> str:
         props = quake.get("properties", {})

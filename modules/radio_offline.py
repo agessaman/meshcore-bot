@@ -12,6 +12,7 @@ import asyncio
 import contextvars
 import threading
 import time
+from enum import Enum, auto
 from typing import Any
 
 # The id of the radio-offline trial the current task was admitted as
@@ -21,13 +22,24 @@ _OFFLINE_TRIAL_SEND: contextvars.ContextVar[int] = contextvars.ContextVar(
 )
 
 
+class SendPhase(Enum):
+    PASSING = auto()
+    BLOCKED = auto()
+    ARMED = auto()
+    IN_FLIGHT = auto()
+
+
 class RadioOfflineBreaker:
     """Mixin for MeshCoreBot; expects ``config``, ``logger`` and ``db_manager``."""
 
     config: Any
     logger: Any
     db_manager: Any
-    _radio_offline_trial: str | None  # None, 'armed' or 'in_flight'
+    _send_phase = SendPhase.PASSING
+
+    @property
+    def _radio_offline(self) -> bool:
+        return self._send_phase is not SendPhase.PASSING
 
     @property
     def is_radio_offline(self) -> bool:
@@ -41,14 +53,14 @@ class RadioOfflineBreaker:
         until it succeeds, which clears the state. The web viewer's "Clear
         Offline Flag" also clears it.
         """
-        if not getattr(self, '_radio_offline', False):
+        if not self._radio_offline:
             return False
         return not self._holds_offline_trial(_OFFLINE_TRIAL_SEND.get())
 
     def _holds_offline_trial(self, trial: int) -> bool:
         """True when *trial* is the id of the trial send currently in flight."""
         return bool(trial) and (
-            getattr(self, '_radio_offline_trial', None) == 'in_flight'
+            self._send_phase is SendPhase.IN_FLIGHT
             and getattr(self, '_radio_offline_trial_id', 0) == trial
         )
 
@@ -77,10 +89,10 @@ class RadioOfflineBreaker:
         ignored.
         """
         with self._offline_lock():
-            if not getattr(self, '_radio_offline', False):
+            if not self._radio_offline:
                 return True, 0
-            if getattr(self, '_radio_offline_trial', None) == 'armed':
-                self._radio_offline_trial = 'in_flight'
+            if self._send_phase is SendPhase.ARMED:
+                self._send_phase = SendPhase.IN_FLIGHT
                 self._radio_offline_trial_id = getattr(self, '_radio_offline_trial_id', 0) + 1
                 return True, self._radio_offline_trial_id
             return False, 0
@@ -88,8 +100,11 @@ class RadioOfflineBreaker:
     @staticmethod
     async def _as_offline_trial(coro: Any, trial: int) -> Any:
         """Run *coro* as offline trial *trial*, so the send-path guards let it through."""
-        _OFFLINE_TRIAL_SEND.set(trial)
-        return await coro
+        token = _OFFLINE_TRIAL_SEND.set(trial)
+        try:
+            return await coro
+        finally:
+            _OFFLINE_TRIAL_SEND.reset(token)
 
     async def _send_as_offline_trial(self, trial: int, send: Any) -> bool:
         """Run an interactive send (``send()`` returns its coroutine) as offline trial *trial*.
@@ -120,7 +135,7 @@ class RadioOfflineBreaker:
         with self._offline_lock():
             if not self._holds_offline_trial(trial):
                 return
-            self._radio_offline_trial = None
+            self._send_phase = SendPhase.BLOCKED
         self.logger.warning("Trial send after a health probe failed; outbound sends stay suppressed")
 
     def _record_send_failure(self, scheduler: Any | None = None, trial: int = 0) -> None:
@@ -145,21 +160,22 @@ class RadioOfflineBreaker:
         )
         send_alert = False
         with self._offline_lock():
+            if trial and not self._holds_offline_trial(trial):
+                return
             self._send_consecutive_failures: int = (
                 getattr(self, '_send_consecutive_failures', 0) + 1
             )
             failures = self._send_consecutive_failures
-            if getattr(self, '_radio_offline', False):
+            if self._radio_offline:
                 if self._holds_offline_trial(trial):
-                    self._radio_offline_trial = None
+                    self._send_phase = SendPhase.BLOCKED
                     self.logger.warning(
                         "Trial send after a health probe failed; outbound sends stay suppressed"
                     )
                 return
             if failures < threshold:
                 return
-            self._radio_offline = True
-            self._radio_offline_trial = None
+            self._send_phase = SendPhase.BLOCKED
             self._radio_offline_generation = getattr(self, '_radio_offline_generation', 0) + 1
             self._radio_offline_since = _dt.datetime.now(_dt.timezone.utc).isoformat()
             send_alert = not getattr(self, '_radio_offline_alerted', False)
@@ -187,8 +203,10 @@ class RadioOfflineBreaker:
         (or an older trial finishing late) cannot clear a newer one.
         """
         with self._offline_lock():
+            if trial and not self._holds_offline_trial(trial):
+                return
             failures = getattr(self, '_send_consecutive_failures', 0)
-            was_offline = bool(getattr(self, '_radio_offline', False))
+            was_offline = self._radio_offline
             clears = was_offline and self._holds_offline_trial(trial)
             if was_offline and not clears:
                 return
@@ -213,14 +231,14 @@ class RadioOfflineBreaker:
         """
         with self._offline_lock():
             if self._holds_offline_trial(trial):
-                self._radio_offline_trial = 'armed'
+                self._send_phase = SendPhase.ARMED
 
     def _allow_offline_trial(self, reason: str) -> None:
         """Arm one trial send while offline; the scheduler's next measured send takes it."""
         with self._offline_lock():
-            if not getattr(self, '_radio_offline', False) or getattr(self, '_radio_offline_trial', None) is not None:
+            if self._send_phase is not SendPhase.BLOCKED:
                 return
-            self._radio_offline_trial = 'armed'
+            self._send_phase = SendPhase.ARMED
         self.logger.info("Radio offline, but %s; the next scheduled send goes out on trial", reason)
 
     def _clear_radio_offline_state(self, expected_generation: int | None = None) -> bool:
@@ -231,7 +249,7 @@ class RadioOfflineBreaker:
         """
         with self._offline_lock():
             if expected_generation is not None and not (
-                getattr(self, '_radio_offline', False)
+                self._radio_offline
                 and getattr(self, '_radio_offline_generation', 0) == expected_generation
             ):
                 return False
@@ -241,8 +259,7 @@ class RadioOfflineBreaker:
 
     def _reset_offline_state_locked(self) -> None:
         """Leave radio-offline state in memory; the caller holds ``_offline_lock`` and publishes."""
-        self._radio_offline = False
-        self._radio_offline_trial = None
+        self._send_phase = SendPhase.PASSING
         self._radio_offline_alerted = False
         self._radio_offline_since = ''
         self._send_consecutive_failures = 0
@@ -259,7 +276,7 @@ class RadioOfflineBreaker:
         """
         with self._offline_publish_lock():
             with self._offline_lock():
-                offline = bool(getattr(self, '_radio_offline', False))
+                offline = self._radio_offline
                 since = getattr(self, '_radio_offline_since', '') if offline else ''
                 generation = getattr(self, '_radio_offline_generation', 0)
             try:
@@ -275,7 +292,7 @@ class RadioOfflineBreaker:
 
     def _radio_offline_sync_due(self) -> bool:
         """True (and starts the 30 s throttle) when the viewer-clear check should run."""
-        if not getattr(self, '_radio_offline', False):
+        if not self._radio_offline:
             return False
         now = time.time()
         if now - getattr(self, '_last_offline_metadata_check', 0.0) < 30:

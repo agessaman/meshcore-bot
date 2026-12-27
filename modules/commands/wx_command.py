@@ -210,6 +210,7 @@ class WxCommand(WeatherCommandMixin, BaseCommand):
     # Read-only informational output; safe for scheduled {cmd:...} rendering.
     render_safe = True
     name = "wx"
+    enabled_attr = "wx_enabled"  # Also holds gwx's independently configured switch.
     translation_ns = "commands.wx"
     keywords = ['wx', 'weather', 'wxa', 'wxalert']
     category = "weather"
@@ -772,14 +773,6 @@ class WxCommand(WeatherCommandMixin, BaseCommand):
                 for keyword in self.keywords
             ),
         )
-
-    def can_execute(self, message: MeshMessage, skip_channel_check: bool = False) -> bool:
-        """Check the wx enable switch, then the base class's channels, cooldown and ACL."""
-        # Check if wx command is enabled
-        if not self.wx_enabled:
-            return False
-
-        return super().can_execute(message, skip_channel_check)
 
     def get_remaining_cooldown(self, user_id: Optional[str] = None) -> int:
         """Get remaining cooldown time for a specific user"""

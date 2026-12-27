@@ -7,6 +7,7 @@ from unittest.mock import AsyncMock, MagicMock, Mock, patch
 
 import pytest
 
+from modules.commands.reload_command import ReloadCommand
 from modules.message_handler import (
     RF_MATCH_CHANNEL_AUTHENTICATED,
     RF_MATCH_EXACT,
@@ -511,6 +512,57 @@ class TestHandleContactMessage:
         handler.bot.meshcore = Mock()
         handler.bot.meshcore.contacts = {}
         handler.bot.translator = None
+
+    @pytest.mark.parametrize("source", ["pending", "refresh", "unknown", "empty", "error"])
+    async def test_dm_sender_admin_acl(self, handler, source):
+        self._setup_handler(handler)
+        key = "a" * 64
+        prefix = "" if source == "empty" else key[:12]
+        handler.bot.config["Admin_ACL"] = {"admin_pubkeys": key}
+        command = ReloadCommand(handler.bot)
+        mc = handler.bot.meshcore
+        mc.contacts = {"b" * 64: {"public_key": "b" * 64}}
+        admin = {key: {"public_key": key, "adv_name": "Admin"}}
+        mc.pending_contacts = admin if source == "pending" else {}
+        if source == "empty":
+            mc.contacts = admin
+
+        async def refresh(*, follow):
+            if source == "error":
+                raise TimeoutError
+            if source == "refresh" and follow:
+                mc.contacts.update(admin)
+            return True
+
+        mc.ensure_contacts = AsyncMock(side_effect=refresh)
+        handler.process_message = AsyncMock()
+        for text in ("reload", "reloadconfig"):
+            event = self._make_event({"pubkey_prefix": prefix, "text": text})
+            await handler.handle_contact_message(event)
+
+        assert handler.process_message.await_count == 2
+        resolved = source in ("pending", "refresh")
+        for call in handler.process_message.await_args_list:
+            message = call.args[0]
+            assert message.sender_pubkey == (key if resolved else prefix)
+            assert command.can_execute_now(message) is resolved
+        if source in ("pending", "empty"):
+            mc.ensure_contacts.assert_not_awaited()
+        else:
+            mc.ensure_contacts.assert_awaited_once_with(follow=True)
+
+    async def test_dm_contact_refresh_throttle_is_per_sender(self, handler):
+        self._setup_handler(handler)
+        mc = handler.bot.meshcore
+        mc.contacts = {}
+        mc.pending_contacts = {}
+        mc.ensure_contacts = AsyncMock(return_value=False)
+
+        assert await handler._resolve_dm_contact("111111111111") is None
+        assert await handler._resolve_dm_contact("111111111111") is None
+        assert await handler._resolve_dm_contact("222222222222") is None
+
+        assert mc.ensure_contacts.await_count == 2
 
     async def test_no_payload_returns_early(self, handler):
         self._setup_handler(handler)

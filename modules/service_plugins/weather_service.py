@@ -13,8 +13,9 @@ import secrets
 import threading
 import time
 import xml.dom.minidom
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import datetime, timedelta, timezone
+from enum import Enum, auto
 from typing import Any, Optional
 from urllib.parse import urlsplit
 
@@ -26,7 +27,9 @@ from apscheduler.triggers.cron import CronTrigger
 from apscheduler.triggers.date import DateTrigger
 
 from .. import alert_format
+from ..channel_retry import PartialSend, send_with_progress
 from ..commands.rain_command import (
+    RainNotifyPhase,
     analyze_precip_nowcast,
     decide_rain_notification,
     episode_probability_temp,
@@ -67,6 +70,27 @@ BLITZ_RECONNECT_MIN_SECONDS = 5.0
 BLITZ_RECONNECT_MAX_SECONDS = 300.0
 BLITZ_STABLE_SESSION_SECONDS = 60.0
 BLITZ_CONNACK_TIMEOUT_SECONDS = 10.0
+
+_MAX_ALERT_ATTEMPTS = 3
+
+
+class ForecastPhase(Enum):
+    STOPPED = auto()
+    READY = auto()
+    FETCHING = auto()
+    WAITING = auto()
+    FETCH_FAILED = auto()
+    SENDING = auto()
+    ACCEPTED = auto()
+    DECLINED = auto()
+    UNKNOWN = auto()
+
+
+@dataclass(frozen=True)
+class ForecastCycle:
+    id: int = 0
+    phase: ForecastPhase = ForecastPhase.STOPPED
+    attempt: int = 0
 
 
 @dataclass(frozen=True)
@@ -225,7 +249,10 @@ class WeatherService(BaseServicePlugin):
         self.rain_nowcast_min_probability = self.bot.config.getint('Weather_Service', 'rain_nowcast_min_probability', fallback=50)
         self.rain_nowcast_cache_seconds = self.bot.config.getint('Weather_Service', 'rain_nowcast_cache_seconds', fallback=300)
 
-        # Track seen alerts to avoid duplicates
+        # Keep active deliveries separate so trimming the recent history cannot replay them.
+        self._active_deliveries: set[str] = set()
+        self._alert_progress: dict[str, PartialSend] = {}
+        self._alert_failures: dict[str, int] = {}
         self.seen_alert_ids: set[str] = set()
 
         # Track last alert check time to only send new alerts
@@ -240,14 +267,12 @@ class WeatherService(BaseServicePlugin):
         self._rain_task: Optional[asyncio.Task] = None
         self._forecast_scheduler: Optional[BackgroundScheduler] = None
         self._forecast_cycle_lock = threading.Lock()
-        self._forecast_cycle_id = 0
-        self._forecast_sent_cycle_id: Optional[int] = None
+        self._forecast_cycle = ForecastCycle()
         self._running = False
 
-        # Rain nowcast episode state (dedup): which notice has fired for the
-        # current rain episode, and the last-push timestamps (cooldown backstop).
-        self._rain_start_announced = False
-        self._rain_end_announced = False
+        # Rain nowcast episode phase (dedup) and last-push timestamps. The
+        # timestamps are a cooldown backstop and survive a dry clear.
+        self._rain_notify_phase = RainNotifyPhase.ARMED
         self._last_rain_start_time: Optional[float] = None
         self._last_rain_end_time: Optional[float] = None
         # "City, ST" / "City, Country" for the proactive push (cached separately
@@ -405,7 +430,9 @@ class WeatherService(BaseServicePlugin):
 
         cancels all background tasks and closes connections.
         """
-        self._running = False
+        with self._forecast_cycle_lock:
+            self._running = False
+            self._forecast_cycle = ForecastCycle(self._forecast_cycle.id)
         self.logger.info("Stopping weather service")
 
         # Cancel background tasks
@@ -483,27 +510,17 @@ class WeatherService(BaseServicePlugin):
 
     def _begin_forecast_cycle(self) -> tuple[int, datetime]:
         with self._forecast_cycle_lock:
-            self._forecast_cycle_id += 1
-            cycle_id = self._forecast_cycle_id
-            self._forecast_sent_cycle_id = None
-        self._cancel_forecast_retry()
+            cycle_id = self._forecast_cycle.id + 1
+            self._forecast_cycle = ForecastCycle(cycle_id, ForecastPhase.READY)
+            self._cancel_forecast_retry()
         return cycle_id, datetime.now(timezone.utc)
 
-    def _forecast_cycle_is_pending(self, cycle_id: int) -> bool:
+    def _advance_forecast(self, expected: ForecastCycle, phase: ForecastPhase) -> bool:
+        """Only the current attempt may advance, even across scheduler threads."""
         with self._forecast_cycle_lock:
-            return (
-                cycle_id == self._forecast_cycle_id
-                and self._forecast_sent_cycle_id != cycle_id
-            )
-
-    def _claim_forecast_send(self, cycle_id: int) -> bool:
-        with self._forecast_cycle_lock:
-            if (
-                cycle_id != self._forecast_cycle_id
-                or self._forecast_sent_cycle_id == cycle_id
-            ):
+            if not self._running or self._forecast_cycle != expected:
                 return False
-            self._forecast_sent_cycle_id = cycle_id
+            self._forecast_cycle = replace(expected, phase=phase)
             return True
 
     def _schedule_forecast_retry(
@@ -532,10 +549,10 @@ class WeatherService(BaseServicePlugin):
             retry_at = now + timedelta(seconds=1)
 
         with self._forecast_cycle_lock:
-            if (
-                cycle_id != self._forecast_cycle_id
-                or self._forecast_sent_cycle_id == cycle_id
-            ):
+            cycle = self._forecast_cycle
+            if (not self._running or cycle.id != cycle_id
+                    or cycle.phase not in (ForecastPhase.READY, ForecastPhase.FETCHING)
+                    or cycle.attempt != retry_attempt):
                 return
             scheduler.add_job(
                 self._send_daily_forecast_retry,
@@ -544,6 +561,7 @@ class WeatherService(BaseServicePlugin):
                 args=[cycle_id, cycle_started_at, next_attempt],
                 replace_existing=True,
             )
+            self._forecast_cycle = ForecastCycle(cycle_id, ForecastPhase.WAITING, next_attempt)
         self.logger.warning(
             "Daily weather forecast will retry at %s (attempt %d/%d)",
             retry_at.isoformat(),
@@ -620,7 +638,7 @@ class WeatherService(BaseServicePlugin):
         cycle_started_at: datetime,
         retry_attempt: int,
     ) -> None:
-        if not self._running or not self._forecast_cycle_is_pending(cycle_id):
+        if not self._running:
             return
         self._run_daily_forecast(cycle_id, cycle_started_at, retry_attempt)
 
@@ -680,8 +698,14 @@ class WeatherService(BaseServicePlugin):
         Fetches the forecast and sends it to the configured channel.
         Uses Open-Meteo for weather data and manages its own error logging.
         """
-        if cycle_id is not None and not self._forecast_cycle_is_pending(cycle_id):
-            return False
+        # Direct, unscheduled requests do not participate in a daily cycle.
+        attempt = None
+        if cycle_id is not None:
+            ready = ForecastPhase.WAITING if retry_attempt else ForecastPhase.READY
+            expected = ForecastCycle(cycle_id, ready, retry_attempt)
+            if not self._advance_forecast(expected, ForecastPhase.FETCHING):
+                return False
+            attempt = replace(expected, phase=ForecastPhase.FETCHING)
 
         try:
             result = await self._get_weather_forecast_result()
@@ -698,27 +722,35 @@ class WeatherService(BaseServicePlugin):
                 return False
 
             if result.text and result.text != error_label:
-                if cycle_id is not None and not self._claim_forecast_send(cycle_id):
-                    return False
-                self._cancel_forecast_retry()
+                if attempt is not None:
+                    if not self._advance_forecast(attempt, ForecastPhase.SENDING):
+                        return False
+                    attempt = replace(attempt, phase=ForecastPhase.SENDING)
                 daily_label = self._translate('services.weather_service.daily_weather')
                 sent = await self.bot.command_manager.send_channel_message(
                     self.weather_channel,
                     f"🌤️ {daily_label}: {result.text}",
                     scope=self.get_mesh_flood_scope(),
                 )
+                if attempt is not None:
+                    outcome = ForecastPhase.ACCEPTED if sent else ForecastPhase.DECLINED
+                    self._advance_forecast(attempt, outcome)
                 if sent:
                     self.logger.info(f"Daily weather forecast sent to {self.weather_channel}")
                 else:
                     self.logger.warning(f"Daily weather forecast could not be sent to {self.weather_channel}")
                 return bool(sent)
             else:
-                self._cancel_forecast_retry()
                 self.logger.warning("Failed to get weather forecast for daily update")
                 return False
         except Exception as e:
             self.logger.error(f"Error sending daily weather forecast: {e}")
             return False
+        finally:
+            # Retry scheduling and completed sends already left this phase.
+            if attempt is not None:
+                failure = ForecastPhase.UNKNOWN if attempt.phase is ForecastPhase.SENDING else ForecastPhase.FETCH_FAILED
+                self._advance_forecast(attempt, failure)
 
     async def _get_weather_forecast(self) -> str:
         """Get weather forecast for configured position using Open-Meteo API.
@@ -975,7 +1007,9 @@ class WeatherService(BaseServicePlugin):
 
         Note: Open-Meteo doesn't provide weather alerts, so we use NOAA which is US-only.
         For international locations, alerts will not be available.
-        Only sends alerts that were issued since the last check.
+        Only sends alerts that were issued since the last check. An alert whose
+        send is not accepted is retried on later checks while it stays in the
+        feed and unexpired, up to ``_MAX_ALERT_ATTEMPTS`` attempts.
         """
         try:
             # Get current time for this check
@@ -1026,16 +1060,23 @@ class WeatherService(BaseServicePlugin):
 
             # Parse ATOM feed with full metadata extraction (same as wx_command)
             alerts = []
+            observed: set[str] = set()
             alertxml = await asyncio.to_thread(xml.dom.minidom.parseString, alert_text)
 
             for entry in alertxml.getElementsByTagName("entry"):
                 try:
-                    self._collect_alert_entry(entry, alerts, time_window_start, current_check_time)
+                    self._collect_alert_entry(entry, alerts, time_window_start, current_check_time, observed)
                 except Exception as e:
                     self.logger.debug(f"Error parsing alert entry: {e}")
                     continue
 
-            # Send new alerts with compact formatting
+            self._active_deliveries.intersection_update(observed)
+            self._alert_failures = {
+                key: count for key, count in self._alert_failures.items() if key in observed
+            }
+            self._alert_progress = {
+                key: progress for key, progress in self._alert_progress.items() if key in observed
+            }
             await self._send_new_alerts(alerts)
 
             # Update last check time
@@ -1048,8 +1089,10 @@ class WeatherService(BaseServicePlugin):
         except Exception as e:
             self.logger.error(f"Error checking weather alerts: {e}")
 
-    def _collect_alert_entry(self, entry: Any, alerts: list, time_window_start: float, current_check_time: float) -> None:
-        """Parse one ATOM alert entry and append it to ``alerts`` when it is unseen and issued inside the window."""
+    def _collect_alert_entry(
+        self, entry: Any, alerts: list, time_window_start: float, current_check_time: float, observed: set[str]
+    ) -> None:
+        """Collect each new or retryable alert once per poll."""
         # Get alert ID
         alert_id_elem = entry.getElementsByTagName("id")
         if not alert_id_elem or not alert_id_elem[0].childNodes:
@@ -1059,8 +1102,14 @@ class WeatherService(BaseServicePlugin):
             return
         alert_id: str = alert_id_value
 
-        # Skip if we've already seen this alert
-        if alert_id in self.seen_alert_ids:
+        if alert_id in observed:
+            return
+        if alert_id in self.seen_alert_ids or alert_id in self._active_deliveries:
+            observed.add(alert_id)
+            return
+        failures = self._alert_failures.get(alert_id, 0)
+        if failures >= _MAX_ALERT_ATTEMPTS:
+            observed.add(alert_id)
             return
 
         # Get entry updated timestamp (most reliable - when alert was last updated/issued)
@@ -1087,35 +1136,60 @@ class WeatherService(BaseServicePlugin):
             alert_issued_time = current_check_time
             self.logger.debug(f"Could not parse time for alert {alert_id}, using current time")
 
-        # Only include alerts issued since last check
-        if alert_issued_time >= time_window_start:
+        observed.add(alert_id)
+        # A failed send already qualified in an earlier poll.
+        if failures or alert_issued_time >= time_window_start:
             alerts.append(alert_dict)
-            self.seen_alert_ids.add(alert_id)
             self.logger.debug(f"New alert {alert_id} issued at {datetime.fromtimestamp(alert_issued_time)}")
         else:
-            # Alert is older than our window, mark as seen but don't send
-            self.seen_alert_ids.add(alert_id)
             self.logger.debug(f"Skipping old alert {alert_id} (issued {datetime.fromtimestamp(alert_issued_time)} before time window start {datetime.fromtimestamp(time_window_start)})")
+
+    def _record_alert_failure(self, alert_id: str) -> None:
+        failures = self._alert_failures.get(alert_id, 0) + 1
+        self._alert_failures[alert_id] = failures
+        if failures == _MAX_ALERT_ATTEMPTS:
+            self._alert_progress.pop(alert_id, None)
+            self.logger.warning("Giving up on weather alert %s after %s attempts", alert_id, failures)
 
     async def _send_new_alerts(self, alerts: list) -> None:
         """Send each new alert to the alerts channel, two seconds apart."""
         for alert in alerts:
+            alert_id = alert["id"]
             try:
-                # Format alert using compact formatter (same as wx_command)
-                alert_text = await self._format_alert_compact(alert, include_details=True)
-
-                await self.bot.command_manager.send_channel_message(
-                    self.alerts_channel,
-                    alert_text,
-                    scope=self.get_mesh_flood_scope(),
+                expiry = alert.get("expires", "")
+                expires = self._parse_iso_time(expiry)
+                # Title text can lack a year or time zone. Avoid guessing on retries.
+                if expiry and expires is None and alert_id in self._alert_failures:
+                    self.logger.debug("Not retrying weather alert %s with unreadable expiry", alert_id)
+                    continue
+                if expires is not None and expires <= time.time():
+                    self._alert_progress.pop(alert_id, None)
+                    continue
+                prior = self._alert_progress.get(alert_id)
+                alert_text = prior.text if prior else await self._format_alert_compact(alert, include_details=True)
+                # Formatting may wait for a shortened link.
+                if expires is not None and expires <= time.time():
+                    self._alert_progress.pop(alert_id, None)
+                    continue
+                outcome = await send_with_progress(
+                    self.bot.command_manager, self._alert_progress, alert_id,
+                    self.alerts_channel, alert_text, scope=self.get_mesh_flood_scope(),
                 )
-                self.logger.info(f"Weather alert sent: {alert.get('title', 'Unknown')}")
-
-                # Small delay between alerts
-                await asyncio.sleep(2)
-
             except Exception as e:
                 self.logger.error(f"Error sending weather alert: {e}")
+                self._record_alert_failure(alert_id)
+                continue
+
+            if outcome.ok is True:
+                self.seen_alert_ids.add(alert_id)
+                self._active_deliveries.add(alert_id)
+                self._alert_failures.pop(alert_id, None)
+                self.logger.info(f"Weather alert sent: {alert.get('title', 'Unknown')}")
+            else:
+                self.logger.warning("Weather alert send declined: %s", alert_id)
+                self._record_alert_failure(alert_id)
+
+            await asyncio.sleep(2)
 
     async def _poll_rain_nowcast_loop(self) -> None:
         """Background task: poll for incoming rain and push a heads-up once per episode."""
@@ -1174,19 +1248,18 @@ class WeatherService(BaseServicePlugin):
 
             prob, temp_f = episode_probability_temp(series, result)
             # Probability gate: skip a low-confidence "incoming" alert, and leave
-            # the announced flag unset so it can still fire if confidence rises.
+            # the phase unchanged so it can still fire if confidence rises.
             if result.state == "dry_incoming" and prob is not None and prob < self.rain_nowcast_min_probability:
                 return
 
             now_ts = time.time()
             since_start = None if self._last_rain_start_time is None else (now_ts - self._last_rain_start_time)
             since_end = None if self._last_rain_end_time is None else (now_ts - self._last_rain_end_time)
-            kind, self._rain_start_announced, self._rain_end_announced = decide_rain_notification(
+            kind, self._rain_notify_phase = decide_rain_notification(
                 result.state,
                 result.minutes,
                 lead_minutes=self.rain_nowcast_lead_minutes,
-                start_announced=self._rain_start_announced,
-                end_announced=self._rain_end_announced,
+                phase=self._rain_notify_phase,
                 seconds_since_last_start=since_start,
                 seconds_since_last_end=since_end,
                 renotify_minutes=self.rain_nowcast_renotify_minutes,

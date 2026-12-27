@@ -4,6 +4,13 @@ This document describes changes that may affect users upgrading from previous ve
 
 For the full release history, see [CHANGELOG.md](https://github.com/agessaman/meshcore-bot/blob/main/CHANGELOG.md).
 
+## Upgrading from v1.3.0 to v1.3.1
+
+v1.3.1 is a bug-fix release with no configuration changes. Back up `config.ini`, `local/` and the bot database before upgrading, then use the normal installer or container update path.
+
+- **Migration 26 adds an index to the feed queue.** It changes no data, but v1.3.0 refuses to start on a database whose schema is newer than it knows. To go back to v1.3.0, restore the database backup you took before upgrading.
+- **Multitest reply templates.** `[Multitest_Command] response_format` now also accepts piped placeholders and filters. Existing templates keep rendering with `str.format` unless they use a `|filter` chain or a quoted literal.
+
 ## Upgrading from v1.2.0 to v1.3.0
 
 v1.3.0 adds features and fixes without removing any configuration key, command or service plugin. Existing configuration files continue to work. Back up `config.ini`, `local/` and the bot database before upgrading, then use the normal installer or container update path. Read **Behavior changes** below: `gwx` now obeys its own settings, and weather units follow one rule.

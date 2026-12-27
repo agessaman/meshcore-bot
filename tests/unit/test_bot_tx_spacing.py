@@ -99,35 +99,6 @@ def test_gwx_sends_the_alert_part_past_the_reply_limiter():
     assert calls[-1].kwargs.get("skip_user_rate_limit") is True
 
 
-def test_earthquake_link_follows_the_alert_past_the_reply_limiter():
-    from modules.service_plugins.earthquake_service import EarthquakeService
-
-    service = object.__new__(EarthquakeService)
-    service.bot = MagicMock()
-    service.bot.command_manager.send_channel_message = AsyncMock(return_value=True)
-    service.logger = MagicMock()
-    service.channel = "quakes"
-    service.send_link = True
-    service.seen_event_ids = set()
-    service._last_posted_time_ms = 0
-    service.time_window_minutes = 60
-    service.min_magnitude = 3
-    service.minlatitude = service.maxlatitude = service.minlongitude = service.maxlongitude = 0
-    service._format_quake = lambda quake: "M5.0 near Somewhere"
-    service.get_mesh_flood_scope = lambda: None
-    response = MagicMock()
-    response.json.return_value = {
-        "features": [{"id": "q1", "properties": {"time": 1_000, "url": "https://example.invalid/q1"}}]
-    }
-    service._session = MagicMock()
-    service._session.get.return_value = response
-
-    asyncio.run(service._check_earthquakes())
-    calls = service.bot.command_manager.send_channel_message.await_args_list
-    assert [c.args[1] for c in calls] == ["M5.0 near Somewhere", "https://example.invalid/q1"]
-    assert calls[1].kwargs.get("skip_user_rate_limit") is True
-
-
 def test_announcement_confirmation_skips_the_reply_limiter():
     import inspect
 

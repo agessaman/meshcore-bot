@@ -13,6 +13,7 @@ class ReloadCommand(BaseCommand):
 
     # Plugin metadata
     name = "reload"
+    enabled_attr = "reload_enabled"
     honors_skip_channel_check = False
     admin_only = True
     keywords = ["reload", "reloadconfig", "configreload"]
@@ -28,6 +29,7 @@ class ReloadCommand(BaseCommand):
             bot: The bot instance.
         """
         super().__init__(bot)
+        self.reload_enabled = self.get_config_value("Reload_Command", "enabled", fallback=True, value_type="bool")
 
     def get_help_text(self, message: MeshMessage | None = None) -> str:
         """Get help text for the reload command.

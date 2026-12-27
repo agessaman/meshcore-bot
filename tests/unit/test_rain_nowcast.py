@@ -6,10 +6,16 @@ synthetic 15-minutely (and hourly) precipitation series. "Now" is supplied
 explicitly, matching how the command derives it from the API's current.time.
 """
 
+from itertools import product
+from typing import Optional
+
+import pytest
+
 from modules.commands.rain_command import (
     RAIN_FAMILY,
     SNOW_FAMILY,
     NowcastResult,
+    RainNotifyPhase,
     _iso_duration_hours,  # noqa: PLC2701 (testing internal helper)
     _nws_hourly,  # noqa: PLC2701
     _nws_weather_code,  # noqa: PLC2701
@@ -266,73 +272,148 @@ def test_precip_descriptor():
 
 # --- decide_rain_notification (proactive push state machine) -----------------
 
-def _decide(state, minutes, *, start=False, end=False, since_start=None, since_end=None,
+def _legacy_decide(
+    state: str,
+    minutes: Optional[int],
+    *,
+    lead_minutes: int,
+    start_announced: bool,
+    end_announced: bool,
+    seconds_since_last_start: Optional[float] = None,
+    seconds_since_last_end: Optional[float] = None,
+    renotify_minutes: int,
+    announce_ending: bool = True,
+) -> tuple[Optional[str], bool, bool]:
+    """Frozen two-flag decision logic for parity checks."""
+    if state == "dry_clear":
+        return (None, False, False)
+
+    if state == "dry_incoming":
+        if minutes is None or minutes > lead_minutes:
+            return (None, start_announced, end_announced)  # coming, but not yet within lead
+        if start_announced:
+            return (None, True, end_announced)
+        if seconds_since_last_start is not None and seconds_since_last_start < renotify_minutes * 60:
+            return (None, start_announced, end_announced)  # cooldown: hold off, stay re-armed
+        return ("starting", True, end_announced)
+
+    # Raining now: the "starting" moment has passed (or was missed) — mark it so a
+    # late "starting" never fires.
+    if state == "raining_continuing":
+        return (None, True, end_announced)
+
+    if state == "raining_stopping":
+        if not announce_ending or minutes is None or minutes > lead_minutes:
+            return (None, True, end_announced)
+        if end_announced:
+            return (None, True, True)
+        if seconds_since_last_end is not None and seconds_since_last_end < renotify_minutes * 60:
+            return (None, True, end_announced)
+        return ("ending", True, True)
+
+    return (None, start_announced, end_announced)
+
+
+_FLAGS = {
+    RainNotifyPhase.ARMED: (False, False),
+    RainNotifyPhase.START_CONSUMED: (True, False),
+    RainNotifyPhase.END_CONSUMED: (True, True),
+}
+
+
+@pytest.mark.parametrize("phase", RainNotifyPhase)
+def test_decide_matches_legacy(phase):
+    states = ("dry_clear", "dry_incoming", "raining_continuing", "raining_stopping", "unknown")
+    elapsed = (None, 1799, 1800, 1801)
+    start, end = _FLAGS[phase]
+    for state, minutes, ss, se, enabled in product(states, (None, 0, 59, 60, 61), elapsed, elapsed, (False, True)):
+        options = dict(lead_minutes=60, renotify_minutes=30, seconds_since_last_start=ss,
+                       seconds_since_last_end=se, announce_ending=enabled)
+        expected = _legacy_decide(state, minutes, start_announced=start, end_announced=end, **options)
+        kind, next_phase = decide_rain_notification(state, minutes, phase=phase, **options)
+        assert (kind, *_FLAGS[next_phase]) == expected, (state, minutes, options)
+
+
+@pytest.mark.parametrize("state, minutes, armed, started, ended", [
+    ("dry_clear", None, (None, "ARMED"), (None, "ARMED"), (None, "ARMED")),
+    ("dry_incoming", 30, ("starting", "START_CONSUMED"), (None, "START_CONSUMED"), (None, "END_CONSUMED")),
+    ("raining_continuing", None, (None, "START_CONSUMED"), (None, "START_CONSUMED"), (None, "END_CONSUMED")),
+    ("raining_stopping", 30, ("ending", "END_CONSUMED"), ("ending", "END_CONSUMED"), (None, "END_CONSUMED")),
+])
+def test_decide_transitions(state, minutes, armed, started, ended):
+    for phase, expected in zip(RainNotifyPhase, (armed, started, ended), strict=True):
+        kind, next_phase = _decide(state, minutes, phase=phase)
+        assert (kind, next_phase.name) == expected
+
+
+def _decide(state, minutes, *, phase=RainNotifyPhase.ARMED, since_start=None, since_end=None,
             lead=60, renotify=30, announce_ending=True):
     return decide_rain_notification(
-        state, minutes, lead_minutes=lead, start_announced=start, end_announced=end,
+        state, minutes, lead_minutes=lead, phase=phase,
         seconds_since_last_start=since_start, seconds_since_last_end=since_end,
         renotify_minutes=renotify, announce_ending=announce_ending,
     )
 
 
 def test_decide_dry_clear_rearms():
-    # dry_clear always ends the episode (both flags -> False), never sends.
-    assert _decide("dry_clear", None, start=True, end=True) == (None, False, False)
-    assert _decide("dry_clear", None) == (None, False, False)
+    # dry_clear always ends the episode, never sends.
+    assert _decide("dry_clear", None, phase=RainNotifyPhase.END_CONSUMED) == (None, RainNotifyPhase.ARMED)
+    assert _decide("dry_clear", None) == (None, RainNotifyPhase.ARMED)
 
 
 def test_decide_raining_continuing_marks_started():
     # Raining with no break in window: mark the start done, fire nothing here.
-    assert _decide("raining_continuing", None) == (None, True, False)
+    assert _decide("raining_continuing", None) == (None, RainNotifyPhase.START_CONSUMED)
 
 
 def test_decide_incoming_fresh_fires_starting():
-    assert _decide("dry_incoming", 30) == ("starting", True, False)
+    assert _decide("dry_incoming", 30) == ("starting", RainNotifyPhase.START_CONSUMED)
 
 
 def test_decide_incoming_already_announced_suppressed():
-    assert _decide("dry_incoming", 30, start=True) == (None, True, False)
+    assert _decide("dry_incoming", 30, phase=RainNotifyPhase.START_CONSUMED) == (None, RainNotifyPhase.START_CONSUMED)
 
 
 def test_decide_incoming_outside_lead_waits():
-    assert _decide("dry_incoming", 90) == (None, False, False)
-    assert _decide("dry_incoming", 90, start=True) == (None, True, False)
+    assert _decide("dry_incoming", 90) == (None, RainNotifyPhase.ARMED)
+    assert _decide("dry_incoming", 90, phase=RainNotifyPhase.START_CONSUMED) == (None, RainNotifyPhase.START_CONSUMED)
 
 
 def test_decide_incoming_none_minutes_waits():
-    assert _decide("dry_incoming", None) == (None, False, False)
+    assert _decide("dry_incoming", None) == (None, RainNotifyPhase.ARMED)
 
 
 def test_decide_start_cooldown_holds_then_releases():
-    assert _decide("dry_incoming", 20, since_start=5 * 60) == (None, False, False)
-    assert _decide("dry_incoming", 20, since_start=31 * 60) == ("starting", True, False)
+    assert _decide("dry_incoming", 20, since_start=5 * 60) == (None, RainNotifyPhase.ARMED)
+    assert _decide("dry_incoming", 20, since_start=31 * 60) == ("starting", RainNotifyPhase.START_CONSUMED)
 
 
 # --- ending notice (symmetric "rain stopping") ---
 
 def test_decide_ending_fires_once():
-    assert _decide("raining_stopping", 20) == ("ending", True, True)
+    assert _decide("raining_stopping", 20) == ("ending", RainNotifyPhase.END_CONSUMED)
     # Already announced this episode -> suppressed.
-    assert _decide("raining_stopping", 20, start=True, end=True) == (None, True, True)
+    assert _decide("raining_stopping", 20, phase=RainNotifyPhase.END_CONSUMED) == (None, RainNotifyPhase.END_CONSUMED)
 
 
 def test_decide_ending_outside_lead_waits():
-    assert _decide("raining_stopping", 90) == (None, True, False)
+    assert _decide("raining_stopping", 90) == (None, RainNotifyPhase.START_CONSUMED)
 
 
 def test_decide_ending_disabled_by_flag():
-    assert _decide("raining_stopping", 20, announce_ending=False) == (None, True, False)
+    assert _decide("raining_stopping", 20, announce_ending=False) == (None, RainNotifyPhase.START_CONSUMED)
 
 
 def test_decide_ending_cooldown_holds_then_releases():
-    assert _decide("raining_stopping", 20, since_end=5 * 60) == (None, True, False)
-    assert _decide("raining_stopping", 20, since_end=31 * 60) == ("ending", True, True)
+    assert _decide("raining_stopping", 20, since_end=5 * 60) == (None, RainNotifyPhase.START_CONSUMED)
+    assert _decide("raining_stopping", 20, since_end=31 * 60) == ("ending", RainNotifyPhase.END_CONSUMED)
 
 
 def test_decide_full_episode_sequence():
     """Simulate the service poll loop across a full episode: 'starting' once,
     then 'ending' once, deduped across polls, both reset on clear."""
-    start_ann, end_ann = False, False
+    phase = RainNotifyPhase.ARMED
+    flags = (False, False)
     last_start, last_end, clock = None, None, 0
     polls = [
         ("dry_clear", None),            # quiet
@@ -347,10 +428,13 @@ def test_decide_full_episode_sequence():
     for state, minutes in polls:
         ss = None if last_start is None else (clock - last_start)
         se = None if last_end is None else (clock - last_end)
-        kind, start_ann, end_ann = decide_rain_notification(
-            state, minutes, lead_minutes=60, start_announced=start_ann, end_announced=end_ann,
-            seconds_since_last_start=ss, seconds_since_last_end=se, renotify_minutes=30,
+        options = dict(lead_minutes=60, seconds_since_last_start=ss, seconds_since_last_end=se, renotify_minutes=30)
+        kind, phase = decide_rain_notification(state, minutes, phase=phase, **options)
+        expected, start, end = _legacy_decide(
+            state, minutes, start_announced=flags[0], end_announced=flags[1], **options,
         )
+        flags = (start, end)
+        assert (kind, _FLAGS[phase]) == (expected, flags)
         if kind == "starting":
             last_start = clock
         elif kind == "ending":

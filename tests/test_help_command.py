@@ -209,6 +209,8 @@ class TestGetSpecificHelp:
         bot = _make_bot()
 
         class LocalCommand:
+            keywords = ["foo"]
+
             def get_help_text(self):
                 return "Simple help"
 
@@ -222,7 +224,7 @@ class TestGetSpecificHelp:
         from modules.commands.ping_command import PingCommand
 
         bot = _make_bot()
-        ping = object.__new__(PingCommand)
+        ping = PingCommand(bot)
         calls = []
 
         def broken_translate(key, **kwargs):
@@ -248,9 +250,9 @@ class TestGetSpecificHelp:
                 return "local help"
 
         bot = _make_bot()
-        bot.command_manager.commands = {"ping": object.__new__(LocalPing)}
+        bot.command_manager.commands = {"ping": LocalPing(bot)}
         cmd = HelpCommand(bot)
-        cmd.get_specific_help("ping", Mock())  # must not raise
+        assert cmd.get_specific_help("ping", mock_message()) == "commands.help.specific"
 
     def test_operator_command_inside_modules_without_message_param_gets_help(self):
         """An installed-only command file in modules/commands may use get_help_text(self)."""
@@ -258,6 +260,7 @@ class TestGetSpecificHelp:
 
         class OperatorWeatherCommand(BaseCommand):
             name = "operatorweather"
+            keywords = ["operatorweather"]
 
             def get_help_text(self):
                 return "operator help"
@@ -267,9 +270,9 @@ class TestGetSpecificHelp:
 
         OperatorWeatherCommand.__module__ = "modules.commands.operatorweather"
         bot = _make_bot()
-        bot.command_manager.commands = {"operatorweather": object.__new__(OperatorWeatherCommand)}
+        bot.command_manager.commands = {"operatorweather": OperatorWeatherCommand(bot)}
         cmd = HelpCommand(bot)
-        cmd.get_specific_help("operatorweather", Mock())  # must not raise
+        assert cmd.get_specific_help("operatorweather", mock_message()) == "commands.help.specific"
 
     def test_wrapped_operator_override_inside_modules_gets_help(self):
         """functools.wraps must not lend an operator override the bundled signature."""
@@ -284,9 +287,9 @@ class TestGetSpecificHelp:
 
         OperatorPing.__module__ = "modules.commands.operator_ping"
         bot = _make_bot()
-        bot.command_manager.commands = {"operatorping": object.__new__(OperatorPing)}
+        bot.command_manager.commands = {"operatorping": OperatorPing(bot)}
         cmd = HelpCommand(bot)
-        cmd.get_specific_help("operatorping", Mock())  # must not raise
+        assert cmd.get_specific_help("operatorping", mock_message()) == "commands.help.specific"
 
     def test_local_plugin_help_keeps_the_typeerror_retry(self):
         """A local get_help_text(message=None) that raises TypeError is retried without it."""
@@ -294,6 +297,8 @@ class TestGetSpecificHelp:
         calls = []
 
         class LocalCommand:
+            keywords = ["foo"]
+
             def get_help_text(self, message=None):
                 calls.append(message)
                 if message is not None:
@@ -367,7 +372,8 @@ class TestGetSpecificHelp:
     def test_no_get_help_text_attribute(self):
         """Command without get_help_text returns no_help key."""
         bot = _make_bot()
-        mock_cmd = MagicMock(spec=[])
+        mock_cmd = MagicMock(spec=["keywords"])
+        mock_cmd.keywords = ["bare"]
         bot.command_manager.commands = {"bare": mock_cmd}
         cmd = HelpCommand(bot)
         result = cmd.get_specific_help("bare")
@@ -440,7 +446,7 @@ class TestGetAvailableCommandsListFiltered:
         msg = mock_message(content="help", channel="general")
         result = cmd.get_available_commands_list(message=msg)
         # ping is excluded; wx should be present
-        assert "wx" in result or "commands.help" in result  # or just no crash
+        assert result == "wx"
 
     def test_command_in_stats_not_in_keyword_mappings(self):
         """Commands returned from DB stats but not in keyword_mappings (lines 218-235)."""
