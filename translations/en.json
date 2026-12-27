@@ -173,6 +173,10 @@
       "multitest",
       "mt"
     ],
+    "ptest": [
+      "ptest",
+      "pt"
+    ],
     "trace": [
       "trace",
       "tracer"
@@ -497,6 +501,10 @@
     "multitest": {
       "description": "Listens for 6 seconds and collects all unique paths from incoming messages with the same packet hash",
       "help": "Listens for 6 seconds and collects all unique paths from incoming messages with the same packet hash"
+    },
+    "ptest": {
+      "description": "Propagation test: how many observers heard your message, over how many routes, with a map link",
+      "help": "ptest (or pt): waits 30s for observers to report your message to CoreScope, then says how many heard it over how many routes, with a map link"
     },
     "trace": {
       "description": "Run link trace (trace=manual path, tracer=round-trip so bot hears return)",
