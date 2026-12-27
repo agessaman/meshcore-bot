@@ -264,3 +264,12 @@ class TestRequestOwnership:
             with pytest.raises(RuntimeError):
                 await cmd.execute(_message())
         assert cmd._lookups == {}
+
+
+def test_settings_page_shows_ptest_off_when_unset():
+    """The Plugins page default matches the command's own opt-in default."""
+    from modules.settings_schema import build_plugin_settings_view
+
+    view = build_plugin_settings_view(configparser.ConfigParser())
+    entry = next(e for e in view if e["name"] == "ptest")
+    assert entry["enabled"] is False

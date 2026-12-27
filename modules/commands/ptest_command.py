@@ -55,6 +55,7 @@ class PropagationTestCommand(BaseCommand):
     keywords = ['ptest', 'pt']
     description = "Propagation test: how many observers heard your message, over how many routes, with a map link"
     category = "meshcore_info"
+    settings_enabled_default = False  # Match the opt-in default in __init__.
 
     # Documentation
     short_description = "Propagation test: which routes carried your message to any observer, with a map link"
