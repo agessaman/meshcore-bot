@@ -152,7 +152,16 @@ Many commands and features have their own section. Options there control whether
   [Aurora_Command]
   enabled = true
   ```
-- Commands without an `enabled` key are typically always available (subject to [Admin_ACL](https://github.com/agessaman/meshcore-bot/blob/main/README.md) for admin-only commands).
+- When `enabled` is absent, each command uses its own default. For example, `announcements` and `hacker` default to off.
+- The minimal example turns on only `help`, `multitest`, `path`, `ping`, `prefix`, `test` and `version`. To add `cmd`, set `enabled = true` under `[Cmd_Command]`. The `[Reload_Command]` and `[Channelpause_Command]` switches control the admin DM commands. If you turn off `reload`, use the web viewer or restart the bot to apply later changes.
+
+### Generated command lists
+
+`help` and `cmd` list enabled commands for the current channel or DM. Both respect per-command `channels` and the `channel_keywords` allowlist. DM-only commands appear only in DMs. Cooldowns and admin permissions are checked when someone runs a command.
+
+`help` puts frequently used commands first. `cmd` prioritizes common commands and includes standalone keywords. Both replies fit one radio message. If you see `(N more)`, send `help all` in a DM for the complete command list or ask about one command with `help <command>`. The aliases `help list` and `help commands` also return the full list in DMs. In channels all three requests give the same short reply as `help`.
+
+Older starter files set fixed replies under `[Keywords]`. To restore generated lists, comment out `help = ...` and `cmd = ...` in both `config.ini` and any `local/config.ini` override, then reload the configuration or restart the bot. A configured `[Cmd_Command] cmd_reference_url` takes priority over both the custom reply and the generated list.
 
 ### Command-specific sections
 

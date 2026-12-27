@@ -10,6 +10,7 @@ from typing import (
     Optional,
 )
 
+from ..command_listing import available_commands, find_help_command, format_command_list, format_help_reply
 from ..models import MeshMessage
 from .base_command import BaseCommand, help_text_for
 
@@ -72,7 +73,7 @@ class HelpCommand(BaseCommand):
         self.logger.debug("Help command executed (handled by keyword matching)")
         return True
 
-    def get_specific_help(self, command_name: str, message: MeshMessage = None) -> str:
+    def get_specific_help(self, command_name: str, message: MeshMessage | None = None) -> str:
         """Get help text for a specific command.
 
         Resolves aliases, finds the corresponding command plugin, and retrieves
@@ -85,38 +86,7 @@ class HelpCommand(BaseCommand):
         Returns:
             str: The formatted help text for the specific command.
         """
-        requested_name = command_name.strip()
-        command = None
-        candidates = [requested_name]
-        if requested_name:
-            base_name = requested_name.split(maxsplit=1)[0]
-            if base_name != requested_name:
-                candidates.append(base_name)
-
-        mappings = getattr(self.bot.command_manager.plugin_loader, 'keyword_mappings', {})
-        for lookup_name in candidates:
-            normalized_name = lookup_name.lower()
-            command = (
-                self.bot.command_manager.commands.get(normalized_name)
-                or self.bot.command_manager.commands.get(lookup_name)
-            )
-            if not command:
-                mapped_name = mappings.get(normalized_name)
-                if mapped_name:
-                    command = self.bot.command_manager.commands.get(mapped_name)
-            if not command:
-                command = next(
-                    (
-                        cmd_instance
-                        for cmd_instance in self.bot.command_manager.commands.values()
-                        if hasattr(cmd_instance, 'keywords')
-                        and normalized_name in [keyword.lower() for keyword in cmd_instance.keywords]
-                    ),
-                    None,
-                )
-            if command:
-                break
-
+        command = find_help_command(self.bot.command_manager, command_name, message)
         if command:
             # Pass message context to get_help_text if the method supports it
             if hasattr(command, 'get_help_text') and callable(command.get_help_text):
@@ -125,9 +95,11 @@ class HelpCommand(BaseCommand):
             else:
                 help_text = self.translate('commands.help.no_help')
             return self.translate('commands.help.specific', command=command_name, help_text=help_text)
-        else:
-            available = self.get_available_commands_list(message)
-            return self.translate('commands.help.unknown', command=command_name, available=available)
+        return format_help_reply(
+            lambda names: self.translate('commands.help.unknown', command=command_name, available=names),
+            lambda budget: self.get_available_commands_list(message, max_length=budget),
+            self.get_max_message_length(message) if message is not None else None,
+        )
 
     def get_general_help(self) -> str:
         """Get general help text.
@@ -166,133 +138,36 @@ class HelpCommand(BaseCommand):
         Returns:
             str: Comma-separated list of command names.
         """
+        manager = self.bot.command_manager
+        commands = available_commands(manager, message)
+        # Stats affect order only. Sort the visible names, including unused ones,
+        # so neither stale rows nor a failed query can add hidden commands.
+        counts: dict[str, int] = defaultdict(int)
         try:
-            # Use the plugin loader's keyword mappings to map keywords/aliases to primary command names
-            plugin_loader = self.bot.command_manager.plugin_loader
-            keyword_mappings = plugin_loader.keyword_mappings.copy() if hasattr(plugin_loader, 'keyword_mappings') else {}
+            mappings = dict(getattr(manager.plugin_loader, "keyword_mappings", {}))
+            for name, command in commands.items():
+                for keyword in getattr(command, "keywords", ()):
+                    mappings.setdefault(keyword.lower(), name)
+                mappings[name.lower()] = name
 
-            # Build a set of all primary command names and ensure they map to themselves
-            # Filter by channel when message is provided
-            primary_names = set()
-            for cmd_name, cmd_instance in self.bot.command_manager.commands.items():
-                if not self._is_command_valid_for_channel(cmd_name, cmd_instance, message):
-                    continue
-                primary_name = cmd_instance.name if hasattr(cmd_instance, 'name') else cmd_name
-                primary_names.add(primary_name)
-                # Ensure primary name maps to itself in keyword_mappings
-                keyword_mappings[primary_name.lower()] = primary_name
+            with self.bot.db_manager.connection() as conn:
+                cursor = conn.cursor()
+                cursor.execute("SELECT name FROM sqlite_master WHERE type='table' AND name='command_stats'")
+                if cursor.fetchone():
+                    cursor.execute("SELECT command_name, COUNT(*) FROM command_stats GROUP BY command_name")
+                    for trigger, count in cursor.fetchall():
+                        primary = mappings.get(trigger.lower())
+                        if primary in commands:
+                            counts[primary] += count
+        except Exception as exc:
+            self.logger.debug(f"Error querying command stats: {exc}")
+            counts.clear()
 
-            # Query the database for command usage statistics
-            command_counts = defaultdict(int)
-            try:
-                with self.bot.db_manager.connection() as conn:
-                    cursor = conn.cursor()
-                    # Check if command_stats table exists
-                    cursor.execute("""
-                        SELECT name FROM sqlite_master
-                        WHERE type='table' AND name='command_stats'
-                    """)
-                    if cursor.fetchone():
-                        # Query command usage
-                        cursor.execute("""
-                            SELECT command_name, COUNT(*) as count
-                            FROM command_stats
-                            GROUP BY command_name
-                        """)
-                        for row in cursor.fetchall():
-                            command_name = row[0]
-                            count = row[1]
-
-                            # Map keyword/alias to primary command name
-                            # First try the plugin_loader's keyword_mappings
-                            primary_name = keyword_mappings.get(command_name.lower())
-
-                            # If not found in mappings, check if it's already a primary name
-                            if primary_name is None:
-                                if command_name in primary_names:
-                                    primary_name = command_name
-                                else:
-                                    # Try to find which command this belongs to by checking all commands
-                                    for cmd_name, cmd_instance in self.bot.command_manager.commands.items():
-                                        # Check if command_name matches the command's name
-                                        cmd_primary = cmd_instance.name if hasattr(cmd_instance, 'name') else cmd_name
-                                        if cmd_primary == command_name:
-                                            primary_name = cmd_primary
-                                            break
-                                        # Check if it's a keyword of this command
-                                        if hasattr(cmd_instance, 'keywords'):
-                                            if command_name.lower() in [k.lower() for k in cmd_instance.keywords]:
-                                                primary_name = cmd_primary
-                                                break
-                                    # If still not found, use the command_name as-is
-                                    if primary_name is None:
-                                        primary_name = command_name
-
-                            if primary_name in primary_names:
-                                command_counts[primary_name] += count
-            except Exception as e:
-                self.logger.debug(f"Error querying command stats: {e}")
-                # If stats table doesn't exist or query fails, fall back to all commands
-                for cmd_name in self.bot.command_manager.commands:
-                    primary_name = self.bot.command_manager.commands[cmd_name].name if hasattr(self.bot.command_manager.commands[cmd_name], 'name') else cmd_name
-                    command_counts[primary_name] = 0
-
-            # Ensure every channel-valid command appears even if it has no usage stats
-            # yet. Without this, a populated command_stats table would make the list show
-            # only previously-used commands (the fallback below only fires when the map
-            # is empty). Unused commands get count 0 and sort after used ones.
-            for pname in primary_names:
-                if pname not in command_counts:
-                    command_counts[pname] = 0
-
-            # If we have stats, sort by count descending, otherwise use all commands
-            if command_counts:
-                # Sort by count descending, then by name for consistency
-                sorted_commands = sorted(
-                    command_counts.items(),
-                    key=lambda x: (-x[1], x[0])
-                )
-                # Extract just the command names (only primary names, no aliases)
-                command_names = [name for name, _ in sorted_commands]
-            else:
-                # Fallback: use all primary command names (filtered by channel)
-                command_names = sorted([
-                    cmd.name if hasattr(cmd, 'name') else name
-                    for name, cmd in self.bot.command_manager.commands.items()
-                    if self._is_command_valid_for_channel(name, cmd, message)
-                ])
-
-            # Apply max_length truncation when reserved for suffix (e.g. " | More: 'help <command>'")
-            return self._format_commands_list_to_length(command_names, max_length)
-
-        except Exception as e:
-            self.logger.error(f"Error getting available commands list: {e}")
-            # Fallback to simple list of all command names (filtered by channel)
-            command_names = sorted([
-                cmd.name if hasattr(cmd, 'name') else name
-                for name, cmd in self.bot.command_manager.commands.items()
-                if self._is_command_valid_for_channel(name, cmd, message)
-            ])
-            return self._format_commands_list_to_length(command_names, max_length)
+        names = sorted(commands, key=lambda name: (-counts[name], name))
+        return self._format_commands_list_to_length(names, max_length)
 
     def _format_commands_list_to_length(
-        self, command_names: list, max_length: Optional[int] = None
+        self, command_names: list[str], max_length: Optional[int] = None
     ) -> str:
-        """Format command names as comma-separated list, optionally truncated to max_length."""
-        if not max_length or max_length <= 0:
-            return ', '.join(command_names)
-        result = []
-        current_length = 0
-        for name in command_names:
-            add_len = len(name) + (2 if result else 0)  # ", " before each after first
-            if current_length + add_len <= max_length:
-                result.append(name)
-                current_length += add_len
-            else:
-                remaining = len(command_names) - len(result)
-                if remaining > 0:
-                    suffix = f" ({remaining} more)"
-                    if current_length + len(suffix) <= max_length:
-                        return ', '.join(result) + suffix
-                break
-        return ', '.join(result)
+        """A nonpositive length historically requests the complete list."""
+        return format_command_list(command_names, max_length if max_length and max_length > 0 else None)

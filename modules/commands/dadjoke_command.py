@@ -121,7 +121,7 @@ class DadJokeCommand(BaseCommand):
             self.record_execution(message.sender_id)
 
             # Get dad joke from API with length handling
-            joke_data = await self.get_dad_joke_with_length_handling()
+            joke_data = await self.get_dad_joke_with_length_handling(self.get_max_message_length(message))
 
             if joke_data is None:
                 await self.send_response(message, "Sorry, couldn't fetch a dad joke right now. Try again later!")
@@ -182,7 +182,7 @@ class DadJokeCommand(BaseCommand):
             self.logger.error(f"Error fetching dad joke from API: {e}")
             return None
 
-    async def get_dad_joke_with_length_handling(self) -> Optional[dict[str, Any]]:
+    async def get_dad_joke_with_length_handling(self, max_bytes: Optional[int] = None) -> Optional[dict[str, Any]]:
         """Get a dad joke from API with length handling based on configuration.
 
         Returns:
@@ -190,7 +190,7 @@ class DadJokeCommand(BaseCommand):
         """
         return await fetch_fitting_joke(
             self.get_dad_joke_from_api, self.format_dad_joke,
-            allow_long=self.long_jokes, logger=self.logger, label="dad joke",
+            allow_long=self.long_jokes, logger=self.logger, label="dad joke", max_bytes=max_bytes,
         )
 
     async def send_dad_joke_with_length_handling(self, message: MeshMessage, joke_data: dict[str, Any]) -> None:
@@ -200,7 +200,10 @@ class DadJokeCommand(BaseCommand):
             message: The message to reply to.
             joke_data: The joke data from the API.
         """
-        await send_joke(self.send_response, message, self.format_dad_joke(joke_data), self.split_dad_joke)
+        await send_joke(
+            self.send_response, message, self.format_dad_joke(joke_data), self.split_dad_joke,
+            max_bytes=self.get_max_message_length(message),
+        )
 
     def split_dad_joke(self, joke_text: str) -> list:
         """Split a long dad joke at a logical point.

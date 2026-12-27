@@ -13,6 +13,7 @@ class ChannelPauseCommand(BaseCommand):
     """Pause or resume channel-triggered bot responses (greeter, keywords, commands)."""
 
     name = "channelpause"
+    enabled_attr = "channelpause_enabled"
     admin_only = True
     keywords = ["channelpause", "channelresume"]
     description = "Pause or resume bot responses on channels (DM only, admin only)"
@@ -22,6 +23,9 @@ class ChannelPauseCommand(BaseCommand):
 
     def __init__(self, bot):
         super().__init__(bot)
+        self.channelpause_enabled = self.get_config_value(
+            "Channelpause_Command", "enabled", fallback=True, value_type="bool"
+        )
 
     def get_help_text(self, message: MeshMessage | None = None) -> str:
         return (

@@ -188,7 +188,7 @@ class JokeCommand(BaseCommand):
             self.record_execution(message.sender_id)
 
             # Get joke from API with length handling
-            joke_data = await self.get_joke_with_length_handling(category)
+            joke_data = await self.get_joke_with_length_handling(category, self.get_max_message_length(message))
 
             if joke_data is None:
                 if category and category.lower() in ['dark']:
@@ -271,11 +271,13 @@ class JokeCommand(BaseCommand):
             self.logger.error(f"Error fetching joke from JokeAPI: {e}")
             return None
 
-    async def get_joke_with_length_handling(self, category: str = None) -> Optional[dict[str, Any]]:
+    async def get_joke_with_length_handling(
+        self, category: str = None, max_bytes: Optional[int] = None
+    ) -> Optional[dict[str, Any]]:
         """Get a joke from API with length handling based on configuration"""
         return await fetch_fitting_joke(
             lambda: self.get_joke_from_api(category), self.format_joke,
-            allow_long=self.long_jokes, logger=self.logger, label="joke",
+            allow_long=self.long_jokes, logger=self.logger, label="joke", max_bytes=max_bytes,
         )
 
     async def send_joke_with_length_handling(self, message: MeshMessage, joke_data: dict[str, Any]) -> None:
@@ -286,7 +288,10 @@ class JokeCommand(BaseCommand):
             joke_data: The joke data from the API.
         """
         # A conservative pause between the two parts, as the weather command uses.
-        await send_joke(self.send_response, message, self.format_joke(joke_data), self.split_joke, pause_seconds=2.0)
+        await send_joke(
+            self.send_response, message, self.format_joke(joke_data), self.split_joke,
+            pause_seconds=2.0, max_bytes=self.get_max_message_length(message),
+        )
 
     def split_joke(self, joke_text: str) -> list[str]:
         """Split a long joke at a logical point.

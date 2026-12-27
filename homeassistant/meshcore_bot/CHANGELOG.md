@@ -1,5 +1,11 @@
 # Changelog
 
+## 1.3.2
+
+### Changed
+
+- Runs MeshCore Bot 1.3.2: replies that no longer spill a few bytes into a second message, a warning when a long bot name causes that, and `help` and `cmd` lists that show only enabled commands. The add-on itself is unchanged; see the bot's [changelog](https://github.com/agessaman/meshcore-bot/blob/main/CHANGELOG.md#132---2026-12-26) for everything in this release.
+
 ## 1.3.1
 
 ### Changed

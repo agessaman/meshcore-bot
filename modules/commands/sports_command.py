@@ -27,6 +27,7 @@ from ..clients.sports_mappings import LEAGUE_MAPPINGS, SPORT_EMOJIS, TEAM_MAPPIN
 from ..clients.thesportsdb_client import TheSportsDBClient
 from ..clients.worldcup_data import WorldCupData
 from ..models import MeshMessage
+from ..reply_fit import take_lines
 from .base_command import BaseCommand
 
 if TYPE_CHECKING:
@@ -148,7 +149,7 @@ class SportsCommand(BaseCommand):
         return self.translate('commands.sports.help')
 
 
-    async def get_default_teams_scores(self) -> str:
+    async def get_default_teams_scores(self, max_length: int = 130) -> str:
         """Get scores for default teams, sorted by game time"""
         if not self.default_teams:
             return self.translate('commands.sports.no_default_teams')
@@ -177,17 +178,7 @@ class SportsCommand(BaseCommand):
             sport_emoji = SPORT_EMOJIS.get(game['sport'], '🏆')
             responses.append(f"{sport_emoji} {game['formatted']}")
 
-        # Join responses with newlines and ensure under 130 characters
-        result = "\n".join(responses)
-        if len(result) > 130:
-            # If still too long, truncate the last response
-            while len(result) > 130 and len(responses) > 1:
-                responses.pop()
-                result = "\n".join(responses)
-            if len(result) > 130:
-                result = result[:127] + "..."
-
-        return result
+        return take_lines(responses, max_length)
 
     def get_league_info(self, league_name: str) -> Optional[dict[str, str]]:
         """Get league information for league queries"""
@@ -296,7 +287,9 @@ class SportsCommand(BaseCommand):
 
         return city_teams
 
-    async def get_city_scores(self, city_teams: list[dict[str, str]], city_name: str) -> str:
+    async def get_city_scores(
+        self, city_teams: list[dict[str, str]], city_name: str, max_length: int = 130
+    ) -> str:
         """Get scores for all teams in a city"""
         if not city_teams:
             return self.translate('commands.sports.no_teams_city', city=city_name)
@@ -323,23 +316,13 @@ class SportsCommand(BaseCommand):
             sport_emoji = SPORT_EMOJIS.get(game['sport'], '🏆')
             responses.append(f"{sport_emoji} {game['formatted']}")
 
-        # Join responses with newlines and ensure under 130 characters
-        result = "\n".join(responses)
-        if len(result) > 130:
-            # If still too long, truncate the last response
-            while len(result) > 130 and len(responses) > 1:
-                responses.pop()
-                result = "\n".join(responses)
-            if len(result) > 130:
-                result = result[:127] + "..."
+        return take_lines(responses, max_length)
 
-        return result
-
-    async def get_league_scores(self, league_info: dict[str, str]) -> str:
+    async def get_league_scores(self, league_info: dict[str, str], max_length: int = 130) -> str:
         """Get upcoming games for a league"""
         # Check if this league uses TheSportsDB
         if league_info.get('api_source') == 'thesportsdb':
-            return await self.get_league_scores_thesportsdb(league_info)
+            return await self.get_league_scores_thesportsdb(league_info, max_length)
 
         # Default to ESPN API
         try:
@@ -356,27 +339,17 @@ class SportsCommand(BaseCommand):
 
             # Format responses with sport emojis
             responses = []
-            for game in game_data[:5]:  # Limit to 5 games to keep under 130 chars
+            for game in game_data[:5]:
                 sport_emoji = SPORT_EMOJIS.get(game['sport'], '🏆')
                 responses.append(f"{sport_emoji} {game['formatted']}")
 
-            # Join responses with newlines and ensure under 130 characters
-            result = "\n".join(responses)
-            if len(result) > 130:
-                # If still too long, truncate the last response
-                while len(result) > 130 and len(responses) > 1:
-                    responses.pop()
-                    result = "\n".join(responses)
-                if len(result) > 130:
-                    result = result[:127] + "..."
-
-            return result
+            return take_lines(responses, max_length)
 
         except Exception as e:
             self.logger.error(f"Error fetching league scores: {e}")
             return self.translate('commands.sports.error_fetching_league', sport=league_info['sport'])
 
-    async def get_league_scores_thesportsdb(self, league_info: dict[str, str]) -> str:
+    async def get_league_scores_thesportsdb(self, league_info: dict[str, str], max_length: int = 130) -> str:
         """Get upcoming games for a league from TheSportsDB"""
         if not self.thesportsdb_client:
             self.logger.error("TheSportsDB client not initialized")
@@ -401,21 +374,9 @@ class SportsCommand(BaseCommand):
 
             # Format responses with sport emojis
             sport_emoji = SPORT_EMOJIS.get(league_info['sport'], '🏆')
-            responses = []
-            current_length = 0
-            max_length = 130
-
-            for game in all_event_data:
-                game_str = f"{sport_emoji} {game['formatted']}"
-                test_length = current_length + len("\n") + len(game_str) if responses else len(game_str)
-
-                if test_length <= max_length:
-                    responses.append(game_str)
-                    current_length = test_length
-                else:
-                    break
-
-            return "\n".join(responses)
+            return take_lines(
+                (f"{sport_emoji} {game['formatted']}" for game in all_event_data), max_length
+            )
 
         except Exception as e:
             self.logger.error(f"Error getting league scores from TheSportsDB: {e}")
@@ -432,7 +393,7 @@ class SportsCommand(BaseCommand):
                 return nation_info
         return None
 
-    async def get_team_scores(self, team_name: str) -> str:
+    async def get_team_scores(self, team_name: str, max_length: int = 130) -> str:
         """Get scores for a specific team or league"""
         # Check if this is a schedule query (team_name ends with " schedule")
         is_schedule_query = team_name.endswith(' schedule')
@@ -444,7 +405,7 @@ class SportsCommand(BaseCommand):
             if league_info:
                 # For league schedule queries, we can return upcoming games
                 # (which is essentially the schedule)
-                return await self.get_league_scores(league_info)
+                return await self.get_league_scores(league_info, max_length)
 
             # Otherwise, treat as team query (with World Cup nation fallback)
             team_info = TEAM_MAPPINGS.get(team_name_clean)
@@ -454,7 +415,7 @@ class SportsCommand(BaseCommand):
                 return self.translate('commands.sports.team_not_found', team=team_name_clean)
 
             try:
-                schedule_info = await self.fetch_team_schedule_formatted(team_info)
+                schedule_info = await self.fetch_team_schedule_formatted(team_info, max_length)
                 if schedule_info:
                     return schedule_info
                 else:
@@ -466,12 +427,12 @@ class SportsCommand(BaseCommand):
         # Check if this is a league query
         league_info = self.get_league_info(team_name)
         if league_info:
-            return await self.get_league_scores(league_info)
+            return await self.get_league_scores(league_info, max_length)
 
         # Check if this is a city search that should return multiple teams
         city_teams = self.get_city_teams(team_name)
         if city_teams:
-            return await self.get_city_scores(city_teams, team_name)
+            return await self.get_city_scores(city_teams, team_name, max_length)
 
         # Otherwise, treat as single team query (with World Cup nation fallback)
         team_info = TEAM_MAPPINGS.get(team_name)
@@ -481,7 +442,7 @@ class SportsCommand(BaseCommand):
             return self.translate('commands.sports.team_not_found', team=team_name)
 
         try:
-            score_info = await self.fetch_team_score(team_info)
+            score_info = await self.fetch_team_score(team_info, max_length)
             if score_info:
                 # fetch_team_score already includes emojis, so return as-is
                 return score_info
@@ -491,49 +452,22 @@ class SportsCommand(BaseCommand):
             self.logger.error(f"Error fetching score for {team_name}: {e}")
             return self.translate('commands.sports.error_fetching_team', team=team_name)
 
-    async def fetch_team_score(self, team_info: dict[str, str]) -> Optional[str]:
+    async def fetch_team_score(self, team_info: dict[str, str], max_length: int = 130) -> Optional[str]:
         """Fetch score information for a team - returns current/next game plus past results"""
         games = await self.fetch_team_games(team_info)
         if not games:
             return None
 
-        # Format games to fit within message limit (130 characters)
-        # Use 125 as a buffer to avoid cutting off mid-game
+        # Whole games only, as many as one message holds
         sport_emoji = SPORT_EMOJIS.get(team_info['sport'], '🏆')
-        formatted_games = []
-        current_length = 0
-        max_length = 125  # Leave buffer to avoid cutoff
-
+        lines = []
         for game in games:
-            # Ensure game['formatted'] doesn't already have an emoji
             game_formatted = game['formatted'].strip()
             # Remove emoji if it's at the start (some games might have it)
             if game_formatted and game_formatted[0] in SPORT_EMOJIS.values():
                 game_formatted = game_formatted[1:].strip()
-
-            game_str = f"{sport_emoji} {game_formatted}"
-            # Check if adding this game would exceed limit
-            if formatted_games:
-                # Account for newline separator
-                test_length = current_length + len("\n") + len(game_str)
-            else:
-                test_length = len(game_str)
-
-            if test_length <= max_length:
-                formatted_games.append(game_str)
-                current_length = test_length
-            else:
-                # Can't fit more games - stop before exceeding limit
-                break
-
-        if not formatted_games:
-            # If even the first game doesn't fit, return it anyway (truncated)
-            game_formatted = games[0]['formatted'].strip()
-            if game_formatted and game_formatted[0] in SPORT_EMOJIS.values():
-                game_formatted = game_formatted[1:].strip()
-            return f"{sport_emoji} {game_formatted[:120]}"
-
-        return "\n".join(formatted_games)
+            lines.append(f"{sport_emoji} {game_formatted}")
+        return take_lines(lines, max_length)
 
     async def fetch_team_games(self, team_info: dict[str, str]) -> list[dict]:
         """Fetch multiple games for a team: current/next game plus past results
@@ -726,58 +660,34 @@ class SportsCommand(BaseCommand):
             team_info['sport'], team_info['league'], team_info['team_id']
         )
 
-    async def fetch_team_schedule_formatted(self, team_info: dict[str, str]) -> Optional[str]:
+    async def fetch_team_schedule_formatted(
+        self, team_info: dict[str, str], max_length: int = 130
+    ) -> Optional[str]:
         """Fetch and format upcoming scheduled games for a team
 
-        Returns formatted schedule with as many games as fit in 130 characters.
+        Returns as many whole games as fit in ``max_length`` bytes.
         """
         games = await self.fetch_team_schedule(team_info)
         if not games:
             return None
 
-        # Format games to fit within message limit (130 characters)
-        # Use 125 as a buffer to avoid cutting off mid-game
+        # Whole games only, as many as one message holds
         sport_emoji = SPORT_EMOJIS.get(team_info['sport'], '🏆')
-        formatted_games = []
-        current_length = 0
-        max_length = 125  # Leave buffer to avoid cutoff
-
+        lines = []
         for game in games:
-            # Ensure game['formatted'] doesn't already have an emoji
             game_formatted = game['formatted'].strip()
             # Remove emoji if it's at the start (some games might have it)
             if game_formatted and game_formatted[0] in SPORT_EMOJIS.values():
                 game_formatted = game_formatted[1:].strip()
-
-            game_str = f"{sport_emoji} {game_formatted}"
-            # Check if adding this game would exceed limit
-            if formatted_games:
-                # Account for newline separator
-                test_length = current_length + len("\n") + len(game_str)
-            else:
-                test_length = len(game_str)
-
-            if test_length <= max_length:
-                formatted_games.append(game_str)
-                current_length = test_length
-            else:
-                # Can't fit more games - stop before exceeding limit
-                break
-
-        if not formatted_games:
-            # If even the first game doesn't fit, return it anyway (truncated)
-            game_formatted = games[0]['formatted'].strip()
-            if game_formatted and game_formatted[0] in SPORT_EMOJIS.values():
-                game_formatted = game_formatted[1:].strip()
-            return f"{sport_emoji} {game_formatted[:120]}"
-
-        return "\n".join(formatted_games)
+            lines.append(f"{sport_emoji} {game_formatted}")
+        return take_lines(lines, max_length)
 
     async def execute(self, message: MeshMessage) -> bool:
         """Main entry point for command execution"""
         try:
             # Record execution for this user (handles cooldown)
             self.record_execution(message.sender_id)
+            max_length = self.get_max_message_length(message)
 
             content = message.content.strip()
             if content.startswith('!'):
@@ -789,9 +699,9 @@ class SportsCommand(BaseCommand):
                 # Check if this channel has an override team
                 if not message.is_dm and message.channel in self.channel_overrides:
                     override_team = self.channel_overrides[message.channel]
-                    response = await self.get_team_scores(override_team)
+                    response = await self.get_team_scores(override_team, max_length)
                 else:
-                    response = await self.get_default_teams_scores()
+                    response = await self.get_default_teams_scores(max_length)
                 return await self.send_response(message, response)
 
             query = parts[1].strip()
@@ -799,17 +709,17 @@ class SportsCommand(BaseCommand):
             # Check if it's a league query (e.g., "nfl", "mlb", etc.)
             league_info = self.get_league_info(query)
             if league_info:
-                scores = await self.get_league_scores(league_info)
+                scores = await self.get_league_scores(league_info, max_length)
                 return await self.send_response(message, scores)
 
             # Check if it's a city query (e.g., "seattle")
             city_teams = self.get_city_teams(query)
             if city_teams:
-                scores = await self.get_city_scores(city_teams, query)
+                scores = await self.get_city_scores(city_teams, query, max_length)
                 return await self.send_response(message, scores)
 
             # Treat as team score query
-            scores = await self.get_team_scores(query)
+            scores = await self.get_team_scores(query, max_length)
             if not scores:
                 return await self.send_response(message, f"No games found for {query}.")
 

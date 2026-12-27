@@ -52,7 +52,9 @@ class MoonCommand(BaseCommand):
             response = self._format_moon_response(moon_info)
 
             # Use the unified send_response method
-            await self.send_response(message, response)
+            # The next full and new moon are the first thing to go when space is short.
+            short = self._format_moon_response(moon_info, with_dates=False)
+            await self.send_response(message, self.fit_response(message, response, short))
             return True
 
         except Exception as e:
@@ -97,11 +99,12 @@ class MoonCommand(BaseCommand):
         # Fallback: return original if no translation found
         return phase_name
 
-    def _format_moon_response(self, moon_info: str) -> str:
+    def _format_moon_response(self, moon_info: str, *, with_dates: bool = True) -> str:
         """Format moon information to be more compact and readable.
 
         Args:
             moon_info: The raw moon info string.
+            with_dates: Include the next full and new moon.
 
         Returns:
             str: The formatted response string.
@@ -136,7 +139,7 @@ class MoonCommand(BaseCommand):
                     illum = self.translate('commands.moon.unknown_illum')
 
                 # Add next full and new moon dates (compact format)
-                if 'FullMoon' in moon_data and 'NewMoon' in moon_data:
+                if with_dates and 'FullMoon' in moon_data and 'NewMoon' in moon_data:
                     full_moon = moon_data['FullMoon']  # e.g., "Sun Sep 07 11:08AM"
                     new_moon = moon_data['NewMoon']    # e.g., "Sun Sep 21 12:54PM"
 

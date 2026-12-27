@@ -9,6 +9,7 @@ import re
 from typing import Optional
 
 from ..models import MeshMessage
+from ..reply_fit import byte_len
 from .base_command import BaseCommand
 
 
@@ -170,8 +171,10 @@ class ChannelsCommand(BaseCommand):
             for channel_name, _description in channels.items():
                 channel_list.append(channel_name)  # Just the channel name
 
-            # Split into multiple messages if needed (130 character limit)
-            messages = self._split_into_messages(channel_list, sub_command)
+            # Split into multiple messages if needed
+            messages = self._split_into_messages(
+                channel_list, sub_command, self.get_max_message_length(message)
+            )
 
             # Send each message with a small delay between them
             await self._send_multiple_messages(message, messages)
@@ -242,7 +245,9 @@ class ChannelsCommand(BaseCommand):
                 category_list.append(self.translate('commands.channels.category_count', category=category, count=count))
 
             # Split into multiple messages if needed
-            messages = self._split_into_messages(category_list, "Available categories")
+            messages = self._split_into_messages(
+                category_list, "Available categories", self.get_max_message_length(message)
+            )
 
             # Send each message with a small delay between them
             await self._send_multiple_messages(message, messages)
@@ -347,12 +352,15 @@ class ChannelsCommand(BaseCommand):
             self.logger.error(f"Error showing specific channel: {e}")
             await self.send_response(message, self.translate('commands.channels.error_retrieving_channel_info', error=str(e)))
 
-    def _split_into_messages(self, channel_list: list, sub_command: str = None) -> list:
-        """Split channel list into multiple messages if they exceed 130 characters.
+    def _split_into_messages(
+        self, channel_list: list, sub_command: str = None, max_length: int = 130
+    ) -> list:
+        """Split channel list into multiple messages if they exceed the message budget.
 
         Args:
             channel_list: List of channel string items.
             sub_command: The current sub-command/category context.
+            max_length: Message budget in UTF-8 bytes.
 
         Returns:
             list: List of message strings ready for sending.
@@ -361,23 +369,23 @@ class ChannelsCommand(BaseCommand):
 
         # Set appropriate header based on sub-command
         current_message = self._get_header_for_subcommand(sub_command)
-        current_length = len(current_message)
+        current_length = byte_len(current_message)
 
         for channel in channel_list:
             # Check if adding this channel would exceed the limit
-            if current_length + len(channel) + 2 > 130:  # +2 for ", " separator
+            if current_length + byte_len(channel) + 2 > max_length:  # +2 for ", " separator
                 # Start a new message
                 expected_header = self._get_continuation_header_for_subcommand(sub_command)
 
                 if current_message != expected_header:
                     messages.append(current_message.rstrip(", "))
                     current_message = self.translate('commands.channels.headers.channels_cont')
-                    current_length = len(current_message)
+                    current_length = byte_len(current_message)
                 else:
                     # If even the first channel is too long, just send it alone
                     messages.append(f"{expected_header}{channel}")
                     current_message = self.translate('commands.channels.headers.channels_cont')
-                    current_length = len(current_message)
+                    current_length = byte_len(current_message)
                     continue
 
             # Add channel to current message
@@ -388,7 +396,7 @@ class ChannelsCommand(BaseCommand):
                 current_message += channel
             else:
                 current_message += f", {channel}"
-            current_length = len(current_message)
+            current_length = byte_len(current_message)
 
         # Add the last message if it has content
         header = self._get_continuation_header_for_subcommand(sub_command)

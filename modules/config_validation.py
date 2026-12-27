@@ -12,6 +12,8 @@ import os
 from pathlib import Path
 from typing import Optional
 
+from .models import LONG_NAME_BYTES
+
 # Severity levels for validation results
 SEVERITY_ERROR = "error"
 SEVERITY_WARNING = "warning"
@@ -231,6 +233,13 @@ def validate_config(config_path: str) -> list[tuple[str, str]]:
             msg = _check_path_writable(db_path, bot_root, "Database path")
             if msg:
                 results.append((SEVERITY_WARNING, msg))
+        name_bytes = len(config.get("Bot", "bot_name", fallback="", raw=True).strip().encode("utf-8"))
+        if name_bytes > LONG_NAME_BYTES:
+            results.append((
+                SEVERITY_WARNING,
+                f"[Bot] bot_name is {name_bytes} bytes. The name is sent with every channel message, so a "
+                f"long one shortens replies or splits them in two. {LONG_NAME_BYTES} bytes or fewer works best.",
+            ))
         # Optional: local_dir_path should exist and be readable when set
         local_dir = config.get("Bot", "local_dir_path", fallback="").strip()
         if local_dir:

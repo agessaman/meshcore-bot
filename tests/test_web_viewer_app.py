@@ -2378,3 +2378,46 @@ class TestFaviconRoutes:
 
     def test_favicon_ico(self, viewer_with_db):
         self._check_route(viewer_with_db, '/favicon.ico')
+
+
+class TestBotNameLengthNotices:
+    """The pages say when a long bot name is costing extra messages."""
+
+    @staticmethod
+    def _store_splits(viewer, name, count=3, size=136):
+        entries = [{"ts": int(time.time()), "bytes": size, "name": name, "regional": False}] * count
+        viewer.db_manager.set_metadata("bot.reply_splits", json.dumps(entries))
+
+    @staticmethod
+    def _get(viewer, path):
+        response = viewer.app.test_client().get(path)
+        assert response.status_code == 200
+        return response.get_data(as_text=True)
+
+    def test_dashboard_is_quiet_without_splits(self, viewer_with_db):
+        assert 'id="split-notice"' not in self._get(viewer_with_db, "/")
+
+    def test_dashboard_reports_splits_and_escapes_the_name(self, viewer_with_db):
+        name = "<b>TwentyByteName</b"
+        self._store_splits(viewer_with_db, name)
+        page = self._get(viewer_with_db, "/")
+        assert 'id="split-notice"' in page
+        assert "17 or fewer would have kept them whole" in page
+        assert name not in page
+
+    def test_dashboard_notice_clears_once_the_configured_name_is_short(self, viewer_with_db):
+        self._store_splits(viewer_with_db, "N" * 20)
+        viewer_with_db.config.set("Bot", "bot_name", "ShortBot")
+        assert 'id="split-notice"' not in self._get(viewer_with_db, "/")
+
+    def test_anonymous_visitors_do_not_see_the_notice(self, viewer_with_db):
+        self._store_splits(viewer_with_db, "N" * 20)
+        viewer_with_db.web_viewer_password = "test-only"
+        assert 'id="split-notice"' not in self._get(viewer_with_db, "/")
+
+    def test_radio_page_hands_the_script_its_limits(self, viewer_with_db):
+        viewer_with_db.config.set("Bot", "bot_name", "N" * 20)
+        page = self._get(viewer_with_db, "/radio")
+        assert f'data-managed-name="{"N" * 20}"' in page
+        assert 'data-frame-limit="155"' in page
+        assert 'data-long-name="16"' in page

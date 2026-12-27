@@ -17,7 +17,14 @@ from cryptography.hazmat.backends import default_backend
 from cryptography.hazmat.primitives.ciphers import Cipher, algorithms, modes
 
 from ..models import MeshMessage
-from ..utils import calculate_distance, geocode_city_sync, geocode_zipcode_sync, rate_limited_nominatim_reverse_sync
+from ..reply_fit import byte_len
+from ..utils import (
+    calculate_distance,
+    geocode_city_sync,
+    geocode_zipcode_sync,
+    rate_limited_nominatim_reverse_sync,
+    truncate_to_bytes,
+)
 from .base_command import BaseCommand
 
 # Incident type codes -> human readable (short versions for mesh)
@@ -773,7 +780,7 @@ class AlertCommand(BaseCommand):
 
         Args:
             incidents: List of incidents to format.
-            max_length: Maximum length of the output string (default 130 for LoRa).
+            max_length: Message budget in UTF-8 bytes.
 
         Returns:
             str: Formatted response string.
@@ -782,21 +789,24 @@ class AlertCommand(BaseCommand):
             return "🚨 No active incidents"
 
         lines = ["🚨"]
-        # Start with emoji (2 chars) + newline (1 char) = 3 chars
-        current_length = 3
+        current_length = byte_len(lines[0])
 
         remaining = len(incidents)
 
         for _i, inc in enumerate(incidents):
             line = self._format_incident_compact(inc)
             # Length includes the line content + newline character
-            line_length = len(line) + 1
+            line_length = byte_len(line) + 1
 
             # Check if we can fit this line at all
             if current_length + line_length > max_length:
                 # Can't fit this line
                 if len(lines) > 1:  # At least one incident shown
                     lines.append(f"({remaining} more)")
+                else:
+                    # A cut incident still beats a bare 🚨
+                    room = max_length - current_length - 4
+                    lines.append(truncate_to_bytes(line, room).rstrip() + "...")
                 break
 
             # Check if this is the last incident
@@ -812,8 +822,8 @@ class AlertCommand(BaseCommand):
                 more_text = f" ({remaining - 1} more)"
                 if current_length + line_length + len(more_text) > max_length:
                     # Can't fit both line and "(X more)", show count instead
-                    if len(lines) > 1:  # At least one incident shown
-                        lines.append(f"({remaining} more)")
+                    # The first incident is worth more than the count of the rest.
+                    lines.append(f"({remaining} more)" if len(lines) > 1 else line)
                     break
                 else:
                     # Can fit both line and "(X more)", add the line
@@ -825,7 +835,7 @@ class AlertCommand(BaseCommand):
         final_message = "\n".join(lines)
 
         # Safety check: ensure we don't exceed max_length (shouldn't happen, but be safe)
-        if len(final_message) > max_length:
+        if byte_len(final_message) > max_length:
             # Find the last complete line before max_length
             # Look for the last newline that would keep us under the limit
             last_newline = final_message.rfind('\n', 0, max_length - 15)  # Reserve 15 chars for "(X more)"
@@ -837,7 +847,7 @@ class AlertCommand(BaseCommand):
                     final_message += f"\n({remaining} more)"
             else:
                 # Fallback: just truncate (shouldn't happen with proper logic above)
-                final_message = final_message[:max_length].rstrip()
+                final_message = truncate_to_bytes(final_message, max_length).rstrip()
 
         return final_message
 
@@ -852,13 +862,14 @@ class AlertCommand(BaseCommand):
             await self.send_response(message, "🚨 No active incidents")
             return
 
-        # Build messages efficiently, grouping incidents to fit within 130 chars
+        # Build messages efficiently, grouping incidents to fit the message budget
+        max_length = self.get_max_message_length(message)
         messages = []
         header = f"🚨 {len(incidents)} incident(s):"
 
         # Start first message with header
         current_lines = [header]
-        current_length = len(header)
+        current_length = byte_len(header)
         # Whether the message being built already carries an incident. Only the
         # first message has a header, so a length check cannot tell "header
         # only" from "one incident, no header" — conflating them let a second
@@ -867,14 +878,14 @@ class AlertCommand(BaseCommand):
 
         for inc in incidents:
             incident_text = self._format_incident_compact(inc)
-            incident_length = len(incident_text)
+            incident_length = byte_len(incident_text)
 
             # Calculate what the message would look like with this incident added
             # (+1 for the joining newline, unless the message is still empty)
             test_length = current_length + (1 if current_lines else 0) + incident_length
 
             # Check if this incident fits in the current message
-            if test_length <= 130:
+            if test_length <= max_length:
                 # It fits, add it
                 current_lines.append(incident_text)
                 current_length = test_length
@@ -1118,7 +1129,7 @@ class AlertCommand(BaseCommand):
                 await self._send_all_response(message, incidents)
             else:
                 # Format and send response (compact mode)
-                response = self._format_response(incidents)
+                response = self._format_response(incidents, self.get_max_message_length(message))
                 await self.send_response(message, response)
             return True
 

@@ -55,7 +55,7 @@ class HfcondCommand(BaseCommand):
 
             # Send response using unified method
             response = self.translate('commands.hfcond.header', info=hf_info)
-            return await self.send_response(message, response)
+            return await self.send_response(message, self.fit_response(message, response, hf_info))
 
         except Exception as e:
             error_msg = self.translate('commands.hfcond.error', error=str(e))
