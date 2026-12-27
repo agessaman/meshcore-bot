@@ -6,6 +6,8 @@ semantic versioning.
 
 ## [Unreleased]
 
+## [1.3.2] - 2026-12-26
+
 ### Changed
 
 - Send `help all`, `help list` or `help commands` in a DM to get every available command, split across messages when needed. In channels these requests still return one short list. Thanks to @TheRealHaoLiu for [#442](https://github.com/agessaman/meshcore-bot/pull/442).
@@ -1407,7 +1409,8 @@ hardening fixes.
   v0.9.0.
 - Discord integration, kg7qin integration notes (`f2936be`, `de6279c`).
 
-[Unreleased]: https://github.com/agessaman/meshcore-bot/compare/v1.3.0...HEAD
+[Unreleased]: https://github.com/agessaman/meshcore-bot/compare/v1.3.2...HEAD
+[1.3.2]: https://github.com/agessaman/meshcore-bot/compare/v1.3.1...v1.3.2
 [1.3.1]: https://github.com/agessaman/meshcore-bot/compare/v1.3.0...v1.3.1
 [1.3.0]: https://github.com/agessaman/meshcore-bot/compare/v1.2.0...v1.3.0
 [1.2.0]: https://github.com/agessaman/meshcore-bot/compare/v1.1.0...v1.2.0
