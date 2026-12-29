@@ -6,6 +6,10 @@ semantic versioning.
 
 ## [Unreleased]
 
+### Fixed
+
+- Packet capture signs one MQTT auth token at a time on the radio. Brokers that renewed at the same moment overwrote each other's signing data, and one was then refused as not authorized until its next renewal.
+
 ## [1.3.2] - 2026-12-26
 
 ### Changed

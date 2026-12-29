@@ -5,6 +5,7 @@ Includes auth token functionality with on-device signing support
 Adapted from meshcore-packet-capture auth_token.py
 """
 
+import asyncio
 import base64
 import hashlib
 import json
@@ -12,8 +13,14 @@ import logging
 import os
 import time
 from typing import Any, Optional
+from weakref import WeakKeyDictionary
 
 logger = logging.getLogger(__name__)
+
+# The radio has a single signing buffer, and sign() fills it over several
+# commands. A second sign() that starts meanwhile resets the buffer, so signing
+# is serialized per connection.
+_device_sign_locks: WeakKeyDictionary[Any, asyncio.Lock] = WeakKeyDictionary()
 
 # Try PyNaCl first (preferred for JWT tokens)
 try:
@@ -289,7 +296,8 @@ async def _create_auth_token_with_device(
 
     # Request device to sign
     try:
-        result = await meshcore_instance.commands.sign(signing_input_bytes)
+        async with _device_sign_locks.setdefault(meshcore_instance, asyncio.Lock()):
+            result = await meshcore_instance.commands.sign(signing_input_bytes)
 
         if result.type == EventType.ERROR:
             error_payload = result.payload if hasattr(result, 'payload') else {}
