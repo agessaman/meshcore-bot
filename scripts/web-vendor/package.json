@@ -11,11 +11,11 @@
     "@fortawesome/fontawesome-free": "7.3.1",
     "@maplibre/maplibre-gl-leaflet": "0.1.4",
     "bootstrap": "5.3.9",
-    "chart.js": "4.6.3",
+    "chart.js": "4.6.4",
     "js-sha256": "1.1.0",
     "leaflet": "1.9.4",
-    "maplibre-gl": "6.22.0",
+    "maplibre-gl": "6.23.1",
     "socket.io-client": "4.8.4",
-    "vis-network": "10.1.7"
+    "vis-network": "10.3.18"
   }
 }
