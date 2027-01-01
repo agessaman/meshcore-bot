@@ -16,7 +16,7 @@ The versions are pinned in `scripts/web-vendor/package.json` and its lockfile, a
 | `@maplibre/maplibre-gl-leaflet` | 0.1.4 | ISC | `vendor/maplibre-gl-leaflet/` |
 | `vis-network` | 10.1.7 | (Apache-2.0 OR MIT) | `vendor/vis-network/` |
 | `js-sha256` | 1.1.0 | MIT | `vendor/js-sha256/` |
-| `@fontsource-variable/dm-sans` | 5.3.1 | OFL-1.1 | `fonts/` |
+| `@fontsource-variable/dm-sans` | 6.0.1 | OFL-1.1 | `fonts/` |
 | `@fontsource-variable/outfit` | 5.3.1 | OFL-1.1 | `fonts/` |
 <!-- vendor-table:end -->
 
