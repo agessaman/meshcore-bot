@@ -6,7 +6,7 @@
     "vendor": "npm ci --ignore-scripts --no-audit --no-fund && node sync.mjs"
   },
   "dependencies": {
-    "@fontsource-variable/dm-sans": "5.3.1",
+    "@fontsource-variable/dm-sans": "6.0.1",
     "@fontsource-variable/outfit": "5.3.1",
     "@fortawesome/fontawesome-free": "7.3.1",
     "@maplibre/maplibre-gl-leaflet": "0.1.4",
