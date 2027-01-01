@@ -7,7 +7,7 @@
   },
   "dependencies": {
     "@fontsource-variable/dm-sans": "5.3.1",
-    "@fontsource-variable/outfit": "5.3.1",
+    "@fontsource-variable/outfit": "6.0.0",
     "@fortawesome/fontawesome-free": "7.3.1",
     "@maplibre/maplibre-gl-leaflet": "0.1.4",
     "bootstrap": "5.3.9",
